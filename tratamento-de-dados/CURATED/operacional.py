@@ -200,32 +200,10 @@ def calcular_kpis(dados, metricas , idmaquina):
         }
     return kpis
 
-#calculo de series, progressao do tempo
-def calcular_series(dados, metricas , idmaquina , resolucao="1h"):
 
-    dados = dados.copy()
-
-    dados["timestamp_local"] = (dados["timestamp"].dt.tz_convert(FUSO_LOCAL))
-    # dados["timestamp_local"] = formatar_timestamp(dados["timestamp"].dt)
-
-    listaserie = []
-    for hora, df in dados.groupby(dados["timestamp_local"].dt.floor(resolucao)):
-    #aqui ele agrupa por resolucao(hora, dia , sla, depende do retorno, o padrao é 1 hora, caso nao declare), ou seja, o primeira retorno é a hora e o df daquela hora, tipo no mysql mesmo, exemplo, 1h : df1 ; 2h: df2
-        listaserie.append({
-            "t": formatar_timestamp(hora),
-            "amostras": len(df),
-            "metricas": calcular_kpis(df, metricas , idmaquina),
-        })
-    return listaserie
-
-def juntar_metricas(destino, kpis, series, resolucao="1h"):
-    #junta as kpis e as series num metrica.json
+def juntar_metricas(destino, kpis):
     gravar_s3(f"{destino}/metricas.json", {
-        "kpis": kpis,
-        "serie": {
-            "resolucao": resolucao,
-            "pontos": series
-        }
+        "kpis": kpis
     })
 
 
@@ -233,38 +211,28 @@ def gravar_janelas(destino, dados, metricas, idmaquina, agora, limites):
     #aqui é essencial, pois tem as 3 janelas que serao usadas no front
     #nesse dicionario é passado o nome (horario) e as configs dele, em que inicio é onde inicia esse intervalo, ou seja, pra 24 horas, é 1 dia atras
     #e a resolucao que sera usada para melhorar a plotagem em grafico usando a resolucao em kpis e series
+    agora_local = agora.tz_convert(FUSO_LOCAL)
+
     janelas = {
-        "24h": {
-            "inicio": agora - pd.Timedelta(hours=24),
-            "resolucao": "1h"
-        },
-        "7d": {
-            "inicio": agora - pd.Timedelta(days=7),
-            "resolucao": "6h"
-        },
-        "30d": {
-            "inicio": agora - pd.Timedelta(days=30),
-            "resolucao": "1D"
-        }
+        "24h": (agora_local.floor("h") - pd.Timedelta(hours=23)).tz_convert("UTC"),
+        "7d": (agora_local.normalize() - pd.Timedelta(days=6)).tz_convert("UTC"),
+        "30d": (agora_local.normalize() - pd.Timedelta(days=29)).tz_convert("UTC")
     }
 
-    for nome, limite in janelas.items():
+    for nome, inicio in janelas.items():
 
-        #aqui os dados sao filtrados para retornar so oq a janela pede, ou seja 24 horas, so os dados das 24 horas
-        dados_filtrados = dados[ (dados["timestamp"] >= limite["inicio"]) & (dados["timestamp"] <= agora)]
+        dados_filtrados = dados[(dados["timestamp"] >= inicio) & (dados["timestamp"] <= agora)]
 
         if dados_filtrados.empty:
             continue
 
-        resolucao = limite["resolucao"]
-
         kpis = calcular_kpis(dados_filtrados, metricas, idmaquina)
-        series = calcular_series(dados_filtrados, metricas, idmaquina, resolucao)
-        picos = gerar_picos(dados_filtrados , limites, resolucao)
 
-        juntar_metricas(f"{destino}/janelas/{nome}", kpis , series, resolucao)
+        picos = gerar_picos(dados_filtrados, limites)
+
+        juntar_metricas(f"{destino}/janelas/{nome}", kpis)
+
         gravar_s3(f"{destino}/janelas/{nome}/picos.json", picos)
-
 
 
 def gerar_atual(dados):
@@ -283,73 +251,6 @@ def gerar_atual(dados):
     }
 
     return atual
-
-
-def gerar_atual_geral(dados):
-
-    maquinas = []
-
-    for id_maquina, grupo in dados.groupby("_id_maquina"):
-        # o group by vai separar todos os dados por maquina , em que id_maquina é esse id e grupo é os dados dessa maquina esepcifica
-
-        atual = gerar_atual(grupo)
-        # vai pegar os dados dessa maquina especifica e gerar o atual
-
-        atual["id_maquina"] = int(id_maquina)
-        # agora colocando o id da maquina que nao tinha no dicionario que vinha de gerar atual
-
-        maquinas.append(atual)
-
-    return {
-        "total_maquinas": len(maquinas),
-        "maquinas": maquinas
-    }
-
-
-# def ler_trusted(prefixo, maquinas):
-
-#     vetor = []
-
-#     paginator = s3.get_paginator("list_objects_v2")
-#     for page in paginator.paginate(Bucket=bucket_silver, Prefix=prefixo):
-#         for i in page.get("Contents", []):
-#             key = i["Key"]
-#             nome_arquivo = key.rsplit("/", 1)[-1]
-
-#             # só dados limpos; dados_nulos_*.csv (descartados) não entram nas métricas
-#             if not (nome_arquivo.startswith("clean_data_") and nome_arquivo.endswith(".csv")):
-#                 continue
-
-#             if key not in CACHE_CSV:
-#                 conteudo = s3.get_object(Bucket=bucket_silver, Key=key)["Body"].read()
-#                 CACHE_CSV[key] = pd.read_csv(io.BytesIO(conteudo), sep=";")
-
-#             df = CACHE_CSV[key].copy()
-
-#             if df.empty:
-#                 continue
-
-#             df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, format="mixed")
-
-#             if "user" not in df.columns:
-#                 print(f"Coluna user não encontrada em {nome_arquivo}: {df.columns.tolist()}")
-#                 continue
-
-#             df["mac"] = df["user"].astype(str).str.strip().str.lower().str.replace("-", ":", regex=False)
-
-#             df = df.merge(maquinas, on="mac")
-
-#             if df.empty:
-#                 continue
-
-#             vetor.append(df)
-
-#     if not vetor:
-#         vazio = pd.DataFrame(columns=["timestamp", "id_farm", "id_sessao", "_id_maquina"])
-#         vazio["timestamp"] = pd.to_datetime(vazio["timestamp"], utc=True)
-#         return vazio
-
-#     return pd.concat(vetor, ignore_index=True)
 
 def carregar_csv(key, maquinas):
     conteudo = s3.get_object(Bucket=bucket_silver, Key=key)["Body"].read()
@@ -924,28 +825,24 @@ def gerar_previsoes(dados, limites, agora):
 
 
 
+
 def main(idempresa, dia):
+
     CACHE_CSV.clear()
     PENDENTES.clear()
 
     nome_sanitizado = sanitizar_nome(buscar_empresa(idempresa))
-    catalogomaq , limites = gravar_catalogo(idempresa , nome_sanitizado)
-    data = pd.to_datetime(dia)
 
-    ano = data.strftime("%Y")
-    mes = data.strftime("%m")
-    dia_numero = data.strftime("%d")
-
-    prefixo_silver = f"{idempresa}/{particao(dia)}/"
-    prefixo_silver_mes = f"{idempresa}/{ano}/{mes}/"
-    prefixo_silver_ano = f"{idempresa}/{ano}/"
+    listamaquinas , limites = gravar_catalogo(idempresa, nome_sanitizado)
 
     maquinas = []
 
     for id_farm in buscar_farm(idempresa):
         for id_sessao in buscar_sessoes(id_farm):
             for maquina in buscar_maquinas_sessao(id_sessao):
+
                 mac = str(maquina["mac_address"]).strip().lower().replace("-", ":")
+
                 maquinas.append({
                     "id_farm": id_farm,
                     "id_sessao": id_sessao,
@@ -953,12 +850,13 @@ def main(idempresa, dia):
                     "mac": mac
                 })
 
-    maquinas = pd.DataFrame(maquinas, columns=["id_farm", "id_sessao", "_id_maquina", "mac"])
+    maquinas = pd.DataFrame(
+        maquinas,
+        columns=["id_farm", "id_sessao", "_id_maquina", "mac"]
+    )
 
     agora = pd.Timestamp.now(tz="UTC")
-
     inicio = agora - pd.Timedelta(days=30)
-        # pega os ultimos 30 dias
 
     meses = pd.period_range(
         start=inicio.strftime("%Y-%m"),
@@ -966,209 +864,106 @@ def main(idempresa, dia):
         freq="M"
     )
 
-   
     historico_vetor = []
 
-    for mes2 in meses:
-        historico_vetor.append(ler_trusted(f"{idempresa}/{mes2.year}/{mes2.month:02d}/", maquinas))
+    for mes in meses:
+        dados = ler_trusted(
+            f"{idempresa}/{mes.year}/{mes.month:02d}/",
+            maquinas
+        )
+
+        historico_vetor.append(dados)
 
     historico = pd.concat(historico_vetor, ignore_index=True)
 
-
-    dados_dia = ler_trusted(prefixo_silver, maquinas)
-
-    if not dados_dia.empty:
-
-        metricas = [c for c in dados_dia.columns if c in NUMERICAS]
-
-        kpis = calcular_kpis(dados_dia, metricas, None)
-        series = calcular_series(dados_dia, metricas, None)
-
-        destinogeralempresadia = (f"{idempresa}/{nome_sanitizado}/operacional/geral/historico/ano={ano}/mes={mes}/dia={dia_numero}")
-
-        juntar_metricas(f"{destinogeralempresadia}", kpis , series)
-
-        for id_farm in dados_dia["id_farm"].unique():
-
-            dados_farm = dados_dia[dados_dia["id_farm"] == id_farm]
-
-            kpis = calcular_kpis(dados_farm, metricas, None)
-            series = calcular_series(dados_farm, metricas, None)
-
-            destinogeralfarmdia = (f"{idempresa}/{nome_sanitizado}/operacional/geral/farm={id_farm}/historico/ano={ano}/mes={mes}/dia={dia_numero}")
-
-            juntar_metricas(f"{destinogeralfarmdia}", kpis , series)
-
-            for id_sessao in dados_farm["id_sessao"].unique():
-
-                dados_sessao = dados_farm[dados_farm["id_sessao"] == id_sessao]
-
-                kpis = calcular_kpis(dados_sessao, metricas, None)
-                series = calcular_series(dados_sessao, metricas, None)
-
-                destinogeralsessaodia = (f"{idempresa}/{nome_sanitizado}/operacional/geral/farm={id_farm}/sessao={id_sessao}/historico/ano={ano}/mes={mes}/dia={dia_numero}")
-
-                juntar_metricas(f"{destinogeralsessaodia}" , kpis , series)
-
-                for id_maquina in dados_sessao["_id_maquina"].unique():
-
-                    dados = dados_sessao[dados_sessao["_id_maquina"] == id_maquina]
-
-                    kpis = calcular_kpis(dados, metricas, id_maquina)
-                    series = calcular_series(dados, metricas, id_maquina)
-
-                    destinoespecificodia = (f"{idempresa}/{nome_sanitizado}/operacional/especifico/farm={id_farm}/sessao={id_sessao}/maquina={id_maquina}/historico/ano={ano}/mes={mes}/dia={dia_numero}")
-
-                    juntar_metricas(f"{destinoespecificodia}" , kpis , series)
-
-    dados_mes = ler_trusted(prefixo_silver_mes, maquinas)
-
-    if not dados_mes.empty:
-
-        metricas = [c for c in dados_mes.columns if c in NUMERICAS]
-
-        kpis = calcular_kpis(dados_mes, metricas, None)
-        series = calcular_series(dados_mes, metricas, None, "1D")
-
-        destinogeralempresames = (f"{idempresa}/{nome_sanitizado}/operacional/geral/historico/ano={ano}/mes={mes}")
-
-        juntar_metricas(f"{destinogeralempresames}", kpis , series, "1D")
-
-        for id_farm in dados_mes["id_farm"].unique():
-
-            dados_farm = dados_mes[dados_mes["id_farm"] == id_farm]
-
-            kpis = calcular_kpis(dados_farm, metricas, None)
-            series = calcular_series(dados_farm, metricas, None, "1D")
-
-            destinogeralfarmmes = (f"{idempresa}/{nome_sanitizado}/operacional/geral/farm={id_farm}/historico/ano={ano}/mes={mes}")
-
-            juntar_metricas(f"{destinogeralfarmmes}", kpis , series, "1D")
-
-            for id_sessao in dados_farm["id_sessao"].unique():
-
-                dados_sessao = dados_farm[dados_farm["id_sessao"] == id_sessao]
-
-                kpis = calcular_kpis(dados_sessao, metricas, None)
-                series = calcular_series(dados_sessao, metricas, None, "1D")
-
-                destinogeralsessaomes = (f"{idempresa}/{nome_sanitizado}/operacional/geral/farm={id_farm}/sessao={id_sessao}/historico/ano={ano}/mes={mes}")
-
-                juntar_metricas(f"{destinogeralsessaomes}", kpis , series, "1D")
-
-                for id_maquina in dados_sessao["_id_maquina"].unique():
-
-                    dados = dados_sessao[dados_sessao["_id_maquina"] == id_maquina]
-
-                    kpis = calcular_kpis(dados, metricas, id_maquina)
-                    series = calcular_series(dados, metricas, id_maquina, "1D")
-
-                    destinoespecificomes = (f"{idempresa}/{nome_sanitizado}/operacional/especifico/farm={id_farm}/sessao={id_sessao}/maquina={id_maquina}/historico/ano={ano}/mes={mes}")
-
-                    juntar_metricas(f"{destinoespecificomes}", kpis , series, "1D")
-
-    dados_ano = ler_trusted(prefixo_silver_ano, maquinas)
-
-    if not dados_ano.empty:
-
-        metricas = [c for c in dados_ano.columns if c in NUMERICAS]
-
-        kpis = calcular_kpis(dados_ano, metricas, None)
-        series = calcular_series(dados_ano, metricas, None, "1D")
-
-        destinogeralempresaano = (f"{idempresa}/{nome_sanitizado}/operacional/geral/historico/ano={ano}")
-
-        juntar_metricas(f"{destinogeralempresaano}", kpis , series, "1D")
-
-        for id_farm in dados_ano["id_farm"].unique():
-
-            dados_farm = dados_ano[dados_ano["id_farm"] == id_farm]
-
-            kpis = calcular_kpis(dados_farm, metricas, None)
-            series = calcular_series(dados_farm, metricas, None, "1D")
-
-            destinogeralfarmano = (f"{idempresa}/{nome_sanitizado}/operacional/geral/farm={id_farm}/historico/ano={ano}")
-
-            juntar_metricas(f"{destinogeralfarmano}", kpis , series, "1D")
-
-            for id_sessao in dados_farm["id_sessao"].unique():
-
-                dados_sessao = dados_farm[dados_farm["id_sessao"] == id_sessao]
-
-                kpis = calcular_kpis(dados_sessao, metricas, None)
-                series = calcular_series(dados_sessao, metricas, None, "1D")
-
-                destinogeralsessaoano = (f"{idempresa}/{nome_sanitizado}/operacional/geral/farm={id_farm}/sessao={id_sessao}/historico/ano={ano}")
-
-                juntar_metricas(f"{destinogeralsessaoano}", kpis , series, "1D")
-
-                for id_maquina in dados_sessao["_id_maquina"].unique():
-
-                    dados = dados_sessao[dados_sessao["_id_maquina"] == id_maquina]
-
-                    kpis = calcular_kpis(dados, metricas, id_maquina)
-                    series = calcular_series(dados, metricas, id_maquina, "1D")
-
-                    destinoespecificoano = (f"{idempresa}/{nome_sanitizado}/operacional/especifico/farm={id_farm}/sessao={id_sessao}/maquina={id_maquina}/historico/ano={ano}")
-
-                    juntar_metricas(f"{destinoespecificoano}", kpis , series, "1D")
-
-
+    if not historico.empty:
+
+        historico = historico[
+            (historico["timestamp"] >= inicio) &
+            (historico["timestamp"] <= agora)
+        ]
 
     if not historico.empty:
 
-        metricas = [c for c in historico.columns if c in NUMERICAS]
-
-        destino = (f"{idempresa}/{nome_sanitizado}/operacional/geral")
+        metricas = [
+            coluna for coluna in MAPA_COMPONENTES.values()
+            if coluna in historico.columns
+        ]
 
         status_todos = gerar_status_geral(historico, limites, agora)
+
         previsoes_todas = gerar_previsoes(historico, limites, agora)
 
-        gravar_s3(f"{destino}/tempo_real/atual.json", gerar_atual_geral(historico))
-        gravar_janelas(destino, historico, metricas, None, agora, limites)
-        gravar_s3(f"{destino}/tempo_real/status.json", status_todos)
-        gravar_s3(f"{destino}/previsoes/previsoes.json", previsoes_todas)
+        destino = f"{idempresa}/{nome_sanitizado}/operacional/geral"
+
+        gravar_s3(
+            f"{destino}/tempo_real/status.json",
+            status_todos
+        )
 
         for id_farm in historico["id_farm"].unique():
 
-            dados_farm = historico[historico["id_farm"] == id_farm]
-            ids_farm = [int(x) for x in dados_farm["_id_maquina"].unique()]
-
-            destino = (f"{idempresa}/{nome_sanitizado}/operacional/geral/farm={id_farm}")
-
-            gravar_s3(f"{destino}/tempo_real/atual.json", gerar_atual_geral(dados_farm))
-            gravar_janelas(destino, dados_farm, metricas, None, agora, limites)
-            gravar_s3(f"{destino}/tempo_real/status.json", [s for s in status_todos if s["id_maquina"] in ids_farm])
+            dados_farm = historico[
+                historico["id_farm"] == id_farm
+            ]
 
             for id_sessao in dados_farm["id_sessao"].unique():
 
-                dados_sessao = dados_farm[dados_farm["id_sessao"] == id_sessao]
-                ids_sessao = [int(x) for x in dados_sessao["_id_maquina"].unique()]
-
-                destino = (f"{idempresa}/{nome_sanitizado}/operacional/geral/farm={id_farm}/sessao={id_sessao}")
-
-                gravar_s3(f"{destino}/tempo_real/atual.json", gerar_atual_geral(dados_sessao))
-                gravar_janelas(destino, dados_sessao, metricas, None, agora, limites)
-                gravar_s3(f"{destino}/tempo_real/status.json", [s for s in status_todos if s["id_maquina"] in ids_sessao])
+                dados_sessao = dados_farm[
+                    dados_farm["id_sessao"] == id_sessao
+                ]
 
                 for id_maquina in dados_sessao["_id_maquina"].unique():
 
-                    dados = dados_sessao[dados_sessao["_id_maquina"] == id_maquina]
+                    dados = dados_sessao[
+                        dados_sessao["_id_maquina"] == id_maquina
+                    ]
 
-                    destino = (f"{idempresa}/{nome_sanitizado}/operacional/especifico/farm={id_farm}/sessao={id_sessao}/maquina={id_maquina}")
+                    destino = (
+                        f"{idempresa}/{nome_sanitizado}/operacional/"
+                        f"especifico/farm={id_farm}/sessao={id_sessao}/"
+                        f"maquina={id_maquina}"
+                    )
 
-                    gravar_s3(f"{destino}/tempo_real/atual.json", gerar_atual(dados))
-                    gravar_janelas(destino, dados, metricas, id_maquina, agora, limites)
+                    gravar_s3(
+                        f"{destino}/tempo_real/atual.json",
+                        gerar_atual(dados)
+                    )
 
-                    status_maquina = [s for s in status_todos if s["id_maquina"] == int(id_maquina)]
-                    previsoes_maquina = [p for p in previsoes_todas if p["id_maquina"] == int(id_maquina)]
+                    gravar_janelas(
+                        destino,
+                        dados,
+                        metricas,
+                        id_maquina,
+                        agora,
+                        limites
+                    )
 
-                    gravar_s3(f"{destino}/tempo_real/status.json", status_maquina[0])
-                    gravar_s3(f"{destino}/previsoes/previsoes.json", previsoes_maquina)
+                    status_maquina = [
+                        s for s in status_todos
+                        if s["id_maquina"] == int(id_maquina)
+                    ]
+
+                    if status_maquina:
+                        gravar_s3(
+                            f"{destino}/tempo_real/status.json",
+                            status_maquina[0]
+                        )
+
+                    previsoes_maquina = [
+                        p for p in previsoes_todas
+                        if p["id_maquina"] == int(id_maquina)
+                    ]
+
+                    gravar_s3(
+                        f"{destino}/previsoes/previsoes.json",
+                        previsoes_maquina
+                    )
 
     enviar_pendentes()
-                    
+
     print(f"Gold concluído: empresa {idempresa}, dia {dia}")
+
 
 def lambda_handler(event, context=None):
     garantir_conexao()
