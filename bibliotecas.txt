@@ -8,3 +8,4 @@ pynvml
 boto3
 nvidia-ml-py
 scikit-learn
+requests
