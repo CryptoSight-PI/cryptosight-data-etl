@@ -5,7 +5,7 @@ import pandas as pd
 import io
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
 from sklearn.linear_model import LinearRegression
 from urllib.parse import unquote_plus
 from concurrent.futures import ThreadPoolExecutor
@@ -128,21 +128,11 @@ def buscar_maquinas_sessao(idsessao):
     # print(maquinas)
     return maquinas
 
-
-
 #deixa o timestamp para o fuso local e chega ate segundos (tira o milisegundos)
 def formatar_timestamp(timestamp):
     return timestamp.tz_convert(FUSO_LOCAL).isoformat(timespec="seconds")
 
 #coloca o conteudo no s3, com base na chave / prefixo
-# def gravar_s3(chave, conteudo):
-#     s3.put_object(
-#         Bucket=bucket_gold,
-#         Key=chave,
-#         Body=json.dumps({"gerado_em": formatar_timestamp(pd.Timestamp.now(tz="UTC")), "dados": conteudo}, ensure_ascii=False, default=float, indent=2),
-#         ContentType="application/json",
-#     )
-
 def gravar_s3(chave, conteudo):
     corpo = json.dumps({"gerado_em": formatar_timestamp(pd.Timestamp.now(tz="UTC")), "dados": conteudo}, ensure_ascii=False, default=float, indent=2)
     PENDENTES.append((chave, corpo))
@@ -252,26 +242,19 @@ def gerar_atual(dados):
 
     return atual
 
-def carregar_csv(key, maquinas):
+def carregar_csv(key):
     conteudo = s3.get_object(Bucket=bucket_silver, Key=key)["Body"].read()
     df = pd.read_csv(io.BytesIO(conteudo), sep=";")
 
     if df.empty:
         return None
 
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, format="mixed")
-
     if "user" not in df.columns:
         print(f"Coluna user não encontrada em {key}: {df.columns.tolist()}")
         return None
 
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, format="mixed")
     df["mac"] = df["user"].astype(str).str.strip().str.lower().str.replace("-", ":", regex=False)
-
-    df = df.merge(maquinas, on="mac")
-
-    if df.empty:
-        return None
-
     return df
 
 
@@ -284,14 +267,13 @@ def ler_trusted(prefixo, maquinas):
         for i in page.get("Contents", []):
             key = i["Key"]
             nome_arquivo = key.rsplit("/", 1)[-1]
-
             if nome_arquivo.startswith("clean_data_") and nome_arquivo.endswith(".csv"):
                 chaves.append(key)
 
     novas = [k for k in chaves if k not in CACHE_CSV]
 
     with ThreadPoolExecutor(TRABALHADORES) as executor:
-        resultados = list(executor.map(carregar_csv, novas, [maquinas] * len(novas)))
+        resultados = list(executor.map(carregar_csv, novas))
 
     for key, df in zip(novas, resultados):
         CACHE_CSV[key] = df
@@ -303,7 +285,7 @@ def ler_trusted(prefixo, maquinas):
         vazio["timestamp"] = pd.to_datetime(vazio["timestamp"], utc=True)
         return vazio
 
-    return pd.concat(vetor, ignore_index=True)
+    return pd.concat(vetor, ignore_index=True).merge(maquinas, on="mac")
 
 def gravar_catalogo(idempresa , nomesanitizado):
     cursor.execute("""select f.id, f.nome, s.id, s.nome, m.id, m.modelo , m.tipo from empresa e join farm f on f.id_empresa = e.id join sessao s on s.id_farm = f.id join maquina m on m.id_sessao = s.id where e.id = %s
@@ -823,12 +805,21 @@ def gerar_previsoes(dados, limites, agora):
     return tabela.to_dict(orient="records")
 
 
+def limpar_cache_antigo(limite):
+    for key in list(CACHE_CSV):
+        p = key.split("/")          
+        try:
+            d = date(int(p[1]), int(p[2]), int(p[3]))
+        except (ValueError, IndexError):
+            continue
+        if d < limite:
+            del CACHE_CSV[key]
 
 
 
 def main(idempresa, dia):
 
-    CACHE_CSV.clear()
+    # CACHE_CSV.clear()
     PENDENTES.clear()
 
     nome_sanitizado = sanitizar_nome(buscar_empresa(idempresa))
@@ -857,6 +848,7 @@ def main(idempresa, dia):
 
     agora = pd.Timestamp.now(tz="UTC")
     inicio = agora - pd.Timedelta(days=30)
+    limpar_cache_antigo(inicio.date() - timedelta(days=1))
 
     meses = pd.period_range(
         start=inicio.strftime("%Y-%m"),
@@ -867,10 +859,7 @@ def main(idempresa, dia):
     historico_vetor = []
 
     for mes in meses:
-        dados = ler_trusted(
-            f"{idempresa}/{mes.year}/{mes.month:02d}/",
-            maquinas
-        )
+        dados = ler_trusted(f"{idempresa}/{mes.year}/{mes.month:02d}/", maquinas)
 
         historico_vetor.append(dados)
 
@@ -878,10 +867,7 @@ def main(idempresa, dia):
 
     if not historico.empty:
 
-        historico = historico[
-            (historico["timestamp"] >= inicio) &
-            (historico["timestamp"] <= agora)
-        ]
+        historico = historico[(historico["timestamp"] >= inicio) & (historico["timestamp"] <= agora)]
 
     if not historico.empty:
 
@@ -896,39 +882,23 @@ def main(idempresa, dia):
 
         destino = f"{idempresa}/{nome_sanitizado}/operacional/geral"
 
-        gravar_s3(
-            f"{destino}/tempo_real/status.json",
-            status_todos
-        )
+        gravar_s3(f"{destino}/tempo_real/status.json", status_todos)
 
         for id_farm in historico["id_farm"].unique():
 
-            dados_farm = historico[
-                historico["id_farm"] == id_farm
-            ]
+            dados_farm = historico[historico["id_farm"] == id_farm]
 
             for id_sessao in dados_farm["id_sessao"].unique():
 
-                dados_sessao = dados_farm[
-                    dados_farm["id_sessao"] == id_sessao
-                ]
+                dados_sessao = dados_farm[dados_farm["id_sessao"] == id_sessao]
 
                 for id_maquina in dados_sessao["_id_maquina"].unique():
 
-                    dados = dados_sessao[
-                        dados_sessao["_id_maquina"] == id_maquina
-                    ]
+                    dados = dados_sessao[dados_sessao["_id_maquina"] == id_maquina]
 
-                    destino = (
-                        f"{idempresa}/{nome_sanitizado}/operacional/"
-                        f"especifico/farm={id_farm}/sessao={id_sessao}/"
-                        f"maquina={id_maquina}"
-                    )
+                    destino = (f"{idempresa}/{nome_sanitizado}/operacional/especifico/farm={id_farm}/sessao={id_sessao}/maquina={id_maquina}")
 
-                    gravar_s3(
-                        f"{destino}/tempo_real/atual.json",
-                        gerar_atual(dados)
-                    )
+                    gravar_s3(f"{destino}/tempo_real/atual.json", gerar_atual(dados))
 
                     gravar_janelas(
                         destino,
@@ -945,20 +915,14 @@ def main(idempresa, dia):
                     ]
 
                     if status_maquina:
-                        gravar_s3(
-                            f"{destino}/tempo_real/status.json",
-                            status_maquina[0]
-                        )
+                        gravar_s3(f"{destino}/tempo_real/status.json", status_maquina[0])
 
                     previsoes_maquina = [
                         p for p in previsoes_todas
                         if p["id_maquina"] == int(id_maquina)
                     ]
 
-                    gravar_s3(
-                        f"{destino}/previsoes/previsoes.json",
-                        previsoes_maquina
-                    )
+                    gravar_s3(f"{destino}/previsoes/previsoes.json", previsoes_maquina)
 
     enviar_pendentes()
 
