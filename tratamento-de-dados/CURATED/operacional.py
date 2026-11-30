@@ -793,17 +793,24 @@ def gerar_previsoes(dados, limites, agora):
                 "componentes": componentes
             })
 
-    if not previsoes:
-        return []
+        if not previsoes:
+            return []
 
-    tabela = pd.DataFrame(previsoes)
-    tabela["ordem_critico"] = tabela["critico_atual"].apply(lambda c: 0 if c is not None else 1)
-    tabela["ordem_horas"] = tabela.apply(lambda p: p["horas_ate_dano"] if p["critico_atual"] is not None else p["proxima_ocorrencia_em_horas"], axis=1)
-    tabela = tabela.sort_values(["ordem_critico", "ordem_horas"], ascending=True, na_position="last")
-    tabela = tabela.drop(columns=["ordem_critico", "ordem_horas"])
-    tabela = tabela.astype(object).where(tabela.notna(), None)
-    return tabela.to_dict(orient="records")
+        def ordem(p):
+            if p["critico_atual"] is not None:
+                grupo = 0
+                horas = p["horas_ate_dano"]
+            else:
+                grupo = 1
+                horas = p["proxima_ocorrencia_em_horas"]
+            return (grupo, horas is None, horas or 0)
+        #aqui retorna um tupla, falando se
+        #grupi = 0 ja esta em critico, entao o sorted da prioridade
+        #segundo regra: se horas for none (true), entao é considerado 1
+        #quem tem previsao é retornado 0, e vem primeiro
+        #e a terceira regra: menos horas  vem primeiro
 
+        return sorted(previsoes, key=ordem)
 
 def limpar_cache_antigo(limite):
     for key in list(CACHE_CSV):
