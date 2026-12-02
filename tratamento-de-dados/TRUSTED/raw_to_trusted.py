@@ -281,10 +281,13 @@ def main(id_empresa, arquivos_empresa, dia):
     conteudo_limpo = csv_em_memoria(limpos)
     conteudo_nulos = csv_em_memoria(nulos)
 
-    conteudo_json = csv_to_json(
-        conteudo_limpo,
-        id_empresa,
-    )
+    limpos_json = limpos.copy()
+    limpos_json["id_empresa"] = id_empresa
+
+    conteudo_json = limpos_json.to_json(
+            orient="records",
+            force_ascii=False
+        ).encode("utf-8")
 
     salvar_s3(
         f"{prefixo}/clean_data_{iddoarquivo}.csv",
@@ -326,46 +329,55 @@ def arquivar_arquivo(chave):
     s3.delete_object(Bucket=bucket_bronze, Key=chave)
 
 
+
 def lambda_handler(event, context=None):
     garantir_conexao()
-    silver_keys = []
-    # o event vem assim:
-    # {"Records": [{"s3": {"bucket": {"name": "..."},
-    #                  "object": {"key": "metrics/2026/11/22/2-2026-11-22_10-00-00-aa-bb.csv"}}}]}
 
-    erros = []
+    grupos = {}
+
     for registro in event["Records"]:
         chave = unquote_plus(registro["s3"]["object"]["key"])
-        # esse daqui é  o caminho do csv
         nome = chave.rsplit("/", 1)[-1]
-        #aqui é so o nome do arquivo csv
 
         if not nome.lower().endswith(".csv") or "_processos_" in nome.lower():
             continue
+
+        partes = chave.split("/")
+        dia = date(int(partes[1]), int(partes[2]), int(partes[3]))
+
+        resultado = re.match(r"^(\d+)[-_]", nome)
+
+        if not resultado:
+            continue
+
+        idempresa = int(resultado.group(1))
+
+        identificador = (idempresa, dia)
+
+        if identificador not in grupos:
+            grupos[identificador] = []
+
+        grupos[identificador].append(chave)
+
+    silver_keys = []
+
+    for (idempresa, dia), arquivos in grupos.items():
         try:
-            try:
-                s3.head_object(Bucket=bucket_bronze, Key=chave)
-            except Exception:
-                continue
-            partes = chave.split("/") 
-            #dividiu o caminho, separando por /         
-            dia = date(int(partes[1]), int(partes[2]), int(partes[3]))
-            # (ano , mes , dia)
-            idempresa = int(re.match(r"^(\d+)[-_]", nome).group(1))
-            #pega o primeiro digito, que seria o id da empresa
+            silver_keys += main(idempresa, arquivos, dia)
 
-            silver_keys += main(idempresa, [chave], dia)
+            for chave in arquivos:
+                arquivar_arquivo(chave)
 
-            arquivar_arquivo(chave)
+            print(
+                f"Empresa {idempresa}: "
+                f"{len(arquivos)} arquivos processados."
+            )
 
         except Exception as erro:
-            print(f"Erro no arquivo {chave}: {erro}")
-            erros.append(chave)
+            print(f"Erro na empresa {idempresa}: {erro}")
+            raise
 
-
-    if erros:
-        raise RuntimeError(f"Falhou: {erros}")
-        # main(idempresa, [chave], dia)
-
-
-    return {"statusCode": 200, "silver_keys": silver_keys}
+    return {
+        "statusCode": 200,
+        "silver_keys": silver_keys
+    }
