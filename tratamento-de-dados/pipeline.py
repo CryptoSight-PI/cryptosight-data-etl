@@ -27,17 +27,32 @@ def rodar_curated(handler, nome, chaves_silver):
     print(f"[{nome}]", handler(evento_s3(chaves_silver)))
 
 
+
 def main_metricas():
     chaves = [c for c in listar_bronze("metrics/") if c.lower().endswith(".csv")]
+
     if not chaves:
         print("Métricas: nada pendente no bronze.")
         return
 
-    print("[trusted métricas]", raw_to_trusted.lambda_handler(evento_s3(chaves)))
+    resultado = raw_to_trusted.lambda_handler(evento_s3(chaves))
 
-    print("[curated operacional]", operacional.lambda_handler({}))
+    print("[trusted métricas]", resultado)
+
+    chaves_silver = resultado["silver_keys"]
+
+    rodar_curated(
+        operacional.lambda_handler,
+        "curated operacional",
+        chaves_silver
+    )
+
     if hasattr(financeiro, "lambda_handler"):
-        print("[curated financeiro]", financeiro.lambda_handler({}))
+        rodar_curated(
+            financeiro.lambda_handler,
+            "curated financeiro",
+            chaves_silver
+        )
 
 
 def main_rede():

@@ -1,8 +1,9 @@
+
 import io
 import re
 from datetime import date
 from urllib.parse import unquote_plus
-
+from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 
 from configenvironment import s3, bucket_silver, bucket_gold, cursor, garantir_conexao
@@ -11,7 +12,6 @@ FUSO_LOCAL = "America/Sao_Paulo"
 
 
 def particao(dia):
-    """date -> '2026/10/21'"""
     return f"{dia:%Y/%m/%d}"
 
 
@@ -60,9 +60,25 @@ def buscar_maquinas_empresa(idempresa):
 
     maquinas = {}
     for mac, id_maquina, id_farm in cursor.fetchall():
-        maquinas[normalizar_mac(mac)] = {"id_farm": id_farm, "id_maquina": id_maquina}
+        maquinas[normalizar_mac(mac)] = {
+            "id_farm": id_farm,
+            "id_maquina": id_maquina
+        }
 
     return maquinas
+
+def ler_csv_s3(key):
+    conteudo = s3.get_object(
+        Bucket=bucket_silver,
+        Key=key
+    )["Body"].read()
+
+    return pd.read_csv(
+        io.BytesIO(conteudo),
+        sep=";"
+    )
+
+
 
 
 def main(idempresa, dia):
@@ -78,7 +94,7 @@ def main(idempresa, dia):
         return
 
     paginator = s3.get_paginator("list_objects_v2")
-    tabelas = []
+    arquivos = []
 
     for page in paginator.paginate(Bucket=bucket_silver, Prefix=prefixo_silver):
         for i in page.get("Contents", []):
@@ -86,15 +102,16 @@ def main(idempresa, dia):
             key = i["Key"]
             nome_arquivo = key.rsplit("/", 1)[-1]
 
-            if not (nome_arquivo.startswith("clean_data_") and nome_arquivo.endswith(".csv")):
-                continue
+            if nome_arquivo.startswith("clean_data_") and nome_arquivo.endswith(".csv"):
+                arquivos.append(key)
 
-            conteudo = s3.get_object(Bucket=bucket_silver, Key=key)["Body"].read()
-            tabelas.append(pd.read_csv(io.BytesIO(conteudo), sep=";"))
 
-    if not tabelas:
+    if not arquivos:
         print(f"Nenhum clean_data encontrado em {prefixo_silver} para a empresa {idempresa}.")
         return
+
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        tabelas = list(executor.map(ler_csv_s3, arquivos))
 
     dados = pd.concat(tabelas, ignore_index=True)
 
@@ -105,6 +122,7 @@ def main(idempresa, dia):
 
     gravadas = 0
     ignorados = 0
+
 
     for mac, grupo in dados.groupby("_mac"):
 
@@ -157,13 +175,21 @@ def lambda_handler(event, context=None):
                 continue
 
             try:
-                alvos.add((int(partes[0]), date(int(partes[1]), int(partes[2]), int(partes[3]))))
+                alvos.add(
+                    (
+                        int(partes[0]),
+                        date(int(partes[1]), int(partes[2]), int(partes[3]))
+                    )
+                )
             except (ValueError, IndexError):
-                print(f"Chave ignorada (fora do padrão): {r['s3']['object']['key']}")
+                print(
+                    f"Chave ignorada (fora do padrão): "
+                    f"{r['s3']['object']['key']}"
+                )
     else:
-        #todas as empresas, dia de hoje
         hoje = pd.Timestamp.now(tz=FUSO_LOCAL).date()
         cursor.execute("select id from empresa")
+
         for (idempresa,) in cursor.fetchall():
             alvos.add((idempresa, hoje))
 

@@ -11,6 +11,7 @@ from urllib.parse import unquote_plus
 from concurrent.futures import ThreadPoolExecutor
 
 
+
 FUSO_LOCAL = "America/Sao_Paulo"
 
 # ver se vai definir isso como os limites ou vai pode escolher frequencia e outras metricas adicionais
