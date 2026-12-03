@@ -28,7 +28,7 @@ MAPA_COMPONENTES = {
     "gpu": "gpu_usage"
 }
 
-MINUTOS_OFFLINE = 10
+MINUTOS_OFFLINE = 60
 
 MARGEM_ATENCAO = 0.10
 
