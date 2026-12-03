@@ -2,14 +2,13 @@ from configenvironment import s3 , bucket_silver , bucket_gold , cursor, garanti
 # from CURATED.utils import sanitizar_nome, buscar_farm , buscar_sessoes , buscar_maquinas_sessao
 # from raw_to_trusted import buscar_empresa, particao, NUMERICAS
 import pandas as pd
+import numpy as np
 import io
 import json
 import re
 from datetime import date, timedelta
-from sklearn.linear_model import LinearRegression
 from urllib.parse import unquote_plus
 from concurrent.futures import ThreadPoolExecutor
-
 
 
 FUSO_LOCAL = "America/Sao_Paulo"
@@ -28,7 +27,7 @@ MAPA_COMPONENTES = {
     "gpu": "gpu_usage"
 }
 
-MINUTOS_OFFLINE = 60
+MINUTOS_OFFLINE = 10
 
 MARGEM_ATENCAO = 0.10
 
@@ -52,6 +51,19 @@ NUMERICAS = [
 CACHE_CSV = {}
 PENDENTES = []
 TRABALHADORES = 16
+
+
+def regressao(x, y):
+    # substitui o LinearRegression do scikit-learn (que e pesado demais pro lambda)
+    # devolve (inclinacao, r2), o mesmo que coef_[0] e score(x, y)
+    x = np.asarray(x, dtype=float).ravel()
+    y = np.asarray(y, dtype=float)
+    inclinacao, intercepto = np.polyfit(x, y, 1)
+    previsto = inclinacao * x + intercepto
+    ss_res = ((y - previsto) ** 2).sum()
+    ss_tot = ((y - y.mean()) ** 2).sum()
+    r2 = 1 - ss_res / ss_tot if ss_tot > 0 else 1.0
+    return float(inclinacao), float(r2)
 
 
 def particao(dia):
@@ -553,10 +565,7 @@ def gerar_previsoes(dados, limites, agora):
 
                 y = serie.values
 
-                modelo = LinearRegression().fit(x, y)
-
-                subida = float(modelo.coef_[0])
-                r2 = float(modelo.score(x, y))
+                subida, r2 = regressao(x, y)
 
             limite_atencao_max = (lim_max * (1 - MARGEM_ATENCAO) if lim_max is not None else None)
 
@@ -666,7 +675,7 @@ def gerar_previsoes(dados, limites, agora):
                     tendencia_critica = "sem_tendencia"
                 else:
                     x = ((recente.index - recente.index[0]).total_seconds() / 3600).values.reshape(-1, 1)
-                    piora = float(LinearRegression().fit(x, recente.values).coef_[0]) * sentido
+                    piora = regressao(x, recente.values)[0] * sentido
 
                     if piora > abs(valor_limite) * 0.005:
                         tendencia_critica = "agravando"
