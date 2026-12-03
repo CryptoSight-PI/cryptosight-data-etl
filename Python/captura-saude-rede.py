@@ -2,7 +2,7 @@ import time
 import psutil
 import requests
 
-URL_API = "http://:/api/v1/dispositivo/cadastro"
+URL_API = "http://SEU_HOST:SUA_PORTA/api/v1/dispositivo/cadastro"
 
 
 def medir_trafego_mbps(intervalo=1.0):
@@ -12,6 +12,7 @@ def medir_trafego_mbps(intervalo=1.0):
         time.sleep(intervalo)
         depois = psutil.net_io_counters()
 
+        # Contador reiniciado: não dá para calcular
         if depois.bytes_recv < antes.bytes_recv or depois.bytes_sent < antes.bytes_sent:
             return None, None
 
@@ -22,17 +23,17 @@ def medir_trafego_mbps(intervalo=1.0):
         return None, None
 
 
-def enviar(mac, ip, jitter_ms, perda_pct):
+def enviar(mac, ip, latencia_ms, jitter_ms, perda_pct):
     download, upload = medir_trafego_mbps()
 
     corpo = {
-        "macAddress": mac,          
-        "ipAddress": ip,             
-    ### "latenciaMs": latencia_ms,   
-        "jitterMs": jitter_ms,       
-        "perdaPct": perda_pct,       
-        "downloadMbps": download,   
-        "uploadMbps": upload,      
+        "macAddress": mac,          # "AA:BB:CC:DD:EE:FF"
+        "ipAddress": ip,            # IPv4
+        "latenciaMs": latencia_ms,  # número >= 0 ou None
+        "jitterMs": jitter_ms,      # número >= 0 ou None
+        "perdaPct": perda_pct,      # 0 a 100
+        "downloadMbps": download,   # NOVO
+        "uploadMbps": upload,       # NOVO
     }
 
     resposta = requests.post(URL_API, json=corpo, timeout=5)
