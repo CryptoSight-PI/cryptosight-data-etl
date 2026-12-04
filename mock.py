@@ -13,7 +13,7 @@ Simula o que o coletor real faz, SEM criar nada no banco (so le):
 
   2) REDE (API) -> POST no servidor TypeScript (/api/v1/dispositivo/cadastro), igual a
                   captura em Python, a cada 60s (e nao a cada 1s). Vai para MySQL
-                  (coleta_rede) e Redis, NAO para o bucket. A qualidade da rede (latencia,
+                  (integridade_rede) e Redis, NAO para o bucket. A qualidade da rede (latencia,
                   jitter, perda, download, upload) PIORA junto com a pressao da maquina.
 
   3) MEDICOES  -> 1 JSON por farm no BRONZE (medicoes/ano=.../mes=.../dia=.../*.json) com
@@ -244,7 +244,7 @@ def carregar_rigs(empresa_id, seed):
         for id_maq, nome, monitorado, lo, hi in cur.fetchall():
             por_maquina.setdefault(id_maq, {})[txt(nome).strip()] = (monitorado, lo, hi)
 
-        cur.execute("SHOW COLUMNS FROM coleta_rede")
+        cur.execute("SHOW COLUMNS FROM integridade_rede")
         colunas_rede = {txt(r[0]) for r in cur.fetchall()}
     finally:
         cur.close()
@@ -846,7 +846,7 @@ def main():
     if not args.sem_rede and not args.dry_run:
         faltam = {"download_mbps", "upload_mbps"} - colunas_rede
         if faltam:
-            print(f"AVISO: coleta_rede nao tem {sorted(faltam)}: o servidor TS vai devolver 500. "
+            print(f"AVISO: integridade_rede nao tem {sorted(faltam)}: o servidor TS vai devolver 500. "
                   f"Rode o ALTER TABLE antes.")
         if not api_alcancavel():
             print(f"AVISO: {API_URL} nao responde agora. O mock continua tentando a cada ciclo.")

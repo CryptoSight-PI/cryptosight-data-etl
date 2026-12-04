@@ -2,7 +2,7 @@ import time
 import psutil
 import requests
 
-URL_API = "http://SEU_HOST:SUA_PORTA/api/v1/dispositivo/cadastro"
+URL_API = "https://SEU_HOST:SUA_PORTA/api/v1/dispositivo/cadastro"
 
 
 def medir_trafego_mbps(intervalo=1.0):
