@@ -1,8 +1,8 @@
 
 from configenvironment import s3, bucket_bronze
 
-from TRUSTED import raw_to_trusted, raw_to_trusted_rede
-from CURATED import operacional, rede, financeiro
+from TRUSTED import raw_to_trusted
+from CURATED import operacional, financeiro
 
 
 def evento_s3(chaves):
@@ -55,17 +55,11 @@ def main_metricas():
         )
 
 
-def main_rede():
-    print("[trusted rede]", raw_to_trusted_rede.lambda_handler({}))
-    print("[curated rede]", rede.lambda_handler({}))
-
-
 def main():
-    for etapa in (main_metricas, main_rede):
-        try:
-            etapa()
-        except Exception as erro:
-            print(f"Erro em {etapa.__name__}: {erro}")
+    try:
+        main_metricas()
+    except Exception as erro:
+        print(f"Erro em {main_metricas.__name__}: {erro}")
     print("Pipeline finalizado.")
 
 
