@@ -3,54 +3,50 @@
 MOCK DE DADOS - CryptoSight
 ===========================
 
-Simula o que o coletor real faz, SEM criar nada no banco (so le):
+Simula o que o coletor real faz.
 
-  1) METRICAS  -> CSVs de CPU/RAM/Disco/Swap/... no bucket BRONZE (metrics/AAAA/MM/DD/...)
-                  Gera so as colunas dos componentes MONITORADOS de cada maquina
-                  (maquina_componente.monitorado = 1) e usa limite_min/limite_max do banco.
-                  Backfill de 24h + loop continuo, com rampas lineares e ruido minimo
-                  (regressao do Gold -> R2 alto -> "risco previsto").
+  0) COMPONENTES (NOVO) -> toda rig passa a monitorar GPU (+ CPU e RAM). Os demais componentes
+                  (disco, swap, temperatura, ventoinha, rede) sao DISTRIBUIDOS entre as rigs de forma
+                  deterministica pela seed, entao as rigs ficam com conjuntos diferentes.
+                  Isso e gravado em maquina_componente (monitorado = 1/0, e linha criada se faltar),
+                  igual ao que o coletor real le do banco. Use --sem-banco para NAO escrever nada.
 
-  1b) HISTORICO -> (NOVO) dias ANTES das 24h do backfill, enviados UMA vez na partida.
-                  Toda rig recebe de 1 a N episodios de pico (dia + hora + componente)
-                  em que o valor passa do limite_max, mesmo as rigs "normal".
-                  Fora dos picos a rig descansa na base. Leve: poucas linhas por hora,
-                  1 arquivo pequeno por rig por dia, e NAO e repetido a cada loop.
+  0b) RIG DO EDA (NOVO) -> UMA rig (a primeira da empresa, ou --rig-eda ID) reproduz os dois graficos do EDA:
+                  - CPU: ~58% -> ~83% em 72h (+0,345 %/h), limite 85%, "deve atingir o limite em 6,2 h"
+                  - alertas: % de criticos por componente (CPU 37,5 | Disco 16,7 | GPU 50 | RAM 31,8 |
+                    Swap 16,7 | Temperatura 63,6 | Ventoinha 26,7), montados no historico antigo.
+                  Para isso o limite_max da CPU dessa rig vai para 85 no banco.
 
-  2) REDE (API) -> POST no servidor TypeScript (/api/v1/dispositivo/cadastro), igual a
-                  captura em Python, a cada 60s (e nao a cada 1s). Vai para MySQL
-                  (integridade_rede) e Redis, NAO para o bucket. A qualidade da rede (latencia,
-                  jitter, perda, download, upload) PIORA junto com a pressao da maquina.
+  VENTOINHA: o coletor real manda em % (fan.current / 5200 * 100), entao o mock tambem manda em %
+  (0-100) e os limites da ventoinha passam para 15 a 85 (banco e memoria).
 
-  3) MEDICOES  -> 1 JSON por farm no BRONZE (medicoes/ano=.../mes=.../dia=.../*.json) com
-                  latencia_pool, latencia_dns e latencia_gateway, tambem a cada 60s.
-                  Acompanha a saude das rigs da farm (farm com rigs criticas = rede pior).
+  1) METRICAS  -> CSVs de CPU/RAM/Disco/Swap/GPU/... no bucket BRONZE (metrics/AAAA/MM/DD/...)
+                  Gera so as colunas dos componentes MONITORADOS de cada maquina.
+                  Backfill de 24h + loop continuo, com rampas lineares e ruido pequeno.
 
-Estados de cada maquina (sorteados com a seed, iguais para quem rodar):
-  normal    : tudo estavel, longe do limite
-  rising    : hoje esta normal, mas sobe e entra em atencao em ~1.5 a 6 h  (risco previsto)
-  attention : perto do limite (a menos de 10%), subindo devagar
-  critical  : acima do limite_max e continua alto
+  1b) HISTORICO -> dias ANTES das 24h do backfill, enviados UMA vez na partida.
+                  Toda rig recebe de 1 a 3 episodios de pico (exceto a rig do EDA, que recebe os
+                  episodios planejados para bater com o grafico).
 
-TEMPOS (variaveis no topo do arquivo, ou flags):
-  INTERVALO_RAW_S    segundos entre rodadas de metricas enviadas ao bronze (raw)   [--interval]
-  INTERVALO_REDIS_S  segundos entre ciclos de rede (API -> Redis/MySQL) + medicoes [--rede-intervalo]
+  2) REDE (API) -> POST no servidor TypeScript (/api/v1/dispositivo/cadastro) a cada 60s.
+  3) MEDICOES  -> 1 JSON por farm no BRONZE (medicoes/...) a cada 60s.
+
+Estados de cada maquina: normal | rising | attention | critical
 
 USO
   pip install boto3 mysql-connector-python python-dotenv tzdata
 
-  python mock_dados.py                       # empresa 1, historico + backfill 24h + loop
-  python mock_dados.py -e 2                  # outra empresa (o id NAO fica no .env)
-  python mock_dados.py --api-url http://IP-DA-EC2:3000   # servidor TS em outro lugar (NAO fica no .env)
-  python mock_dados.py --once                # so o historico + 1 ciclo de rede
-  python mock_dados.py --historico-dias 30   # historico antigo de 30 dias (enche o filtro 30d)
-  python mock_dados.py --historico-dias 0    # nao envia o historico antigo
-  python mock_dados.py --sujeira 0.2         # 20% das medicoes de farm vem sujas (nulo/texto/outlier)
-  python mock_dados.py --estado 3=critical --estado 7=rising   # forca estados
-  python mock_dados.py --offline 5,9         # rigs 5 e 9 ficam offline (sem rede/live)
-  python mock_dados.py --dry-run             # nao usa AWS nem API: grava em ./mock_saida
-  python mock_dados.py --sem-rede            # so metricas
-  python mock_dados.py --sem-metricas        # so rede
+  python mock.py                          # empresa 1, historico + backfill 24h + loop
+  python mock.py -e 2
+  python mock.py --api-url http://IP-DA-EC2:3000
+  python mock.py --once
+  python mock.py --historico-dias 30
+  python mock.py --rig-eda 4              # escolhe a rig do EDA
+  python mock.py --sem-eda                # nenhuma rig especial
+  python mock.py --sem-banco              # nao escreve em maquina_componente (so o mock muda)
+  python mock.py --dry-run                # nao usa AWS, API nem escreve no banco: grava em ./mock_saida
+  python mock.py --estado 3=critical --estado 7=rising
+  python mock.py --offline 5,9
 
   Ctrl+C para parar.
 
@@ -102,7 +98,7 @@ DB = {
 BUCKET = os.getenv("AWS_BUCKET_BRONZE") or os.getenv("AWS_BUCKET_RAW")
 REGION = os.getenv("AWS_DEFAULT_REGION") or None
 
-API_URL = "http://localhost:3000"      # padrao; troque com --api-url (nao fica no .env)
+API_URL = "http://localhost:3000"
 API_PATH = "/api/v1/dispositivo/cadastro"
 
 FUSO_COLETOR = "America/Sao_Paulo"
@@ -129,41 +125,77 @@ PRIMARIA = {
     "ventoinha": "fans_speed",
 }
 COMP_POR_COL = {col: comp for comp, col in PRIMARIA.items()}
-PERCENT = {"cpu_percent", "ram_percent", "swap_memory_percent", "gpu_usage"}
+PERCENT = {"cpu_percent", "ram_percent", "swap_memory_percent", "gpu_usage", "fans_speed"}
 
-# usados so se o banco estiver com limite NULL
+# mesmos limites do INSERT de seed (usados so se o banco estiver com NULL ou faltar a linha)
 LIMITES_PADRAO = {
-    "cpu": (10, 85),
-    "ram": (10, 90),
-    "swap": (0, 90),
+    "cpu": (10, 95),
+    "rede": (10, 1000),
+    "ram": (0, 95),
     "disco": (0, 700),
-    "temperatura": (30, 80),
     "gpu": (0, 90),
-    "ventoinha": (600, 4500),
+    "swap": (0, 96),
+    "ventoinha": (15, 85),            # EM %: o coletor manda fan.current / 5200 * 100
+    "temperatura": (30, 80),
 }
 
+# limites que o mock impoe (no banco e na memoria) por serem de outra unidade que o seed antigo
+LIMITES_FORCADOS = {"ventoinha": (15, 85)}
+
+# --- distribuicao de componentes entre as rigs
+COMPONENTES_OBRIGATORIOS = ("cpu", "ram", "gpu")          # TODA rig tem GPU
+COMPONENTES_OPCIONAIS = {                                 # fracao das rigs que monitora cada um
+    "disco": 0.75,
+    "swap": 0.75,
+    "temperatura": 0.60,
+    "ventoinha": 0.55,
+    "rede": 0.60,
+}
+ORDEM_COMPONENTES = ["cpu", "ram", "gpu", "disco", "swap", "temperatura", "ventoinha", "rede"]
+SIGLAS = {"cpu": "CPU", "ram": "RAM", "gpu": "GPU", "disco": "DSK", "swap": "SWP",
+          "temperatura": "TMP", "ventoinha": "FAN", "rede": "NET"}
+
 MARGEM_ATENCAO = 0.10                      # atencao = a menos de 10% do limite
-HORAS_ATE_ATENCAO = [1.5, 2, 2, 3, 4, 6]   # "rising" entra em atencao nesse prazo
+HORAS_ATE_ATENCAO = [1.5, 2, 2, 3, 4, 6]
 MIX_PADRAO = {"rising": 0.35, "attention": 0.20, "critical": 0.15}
 ESTADOS = ("normal", "rising", "attention", "critical")
 
-# Acima do limite o Gold (tendencia_critica) so diz "agravando"/"recuperando" se |inclinacao| > 0,5% do
-# limite por hora (ultimas 6 medias horarias); abaixo disso mostra "estavel". Toda subida/descida do mock
-# fica acima disso (com folga) e nao ha patamar plano no pico, entao o KPI nunca cai em "estavel".
 SLOPE_MIN = 0.012       # inclinacao minima das rampas (fracao do limite por hora)
-
 SIGMA_NORMAL = 0.004    # ruido (fracao do limite) de quem nao tem tendencia
 SIGMA_ALVO = 0.0004     # ruido minimo de quem tem tendencia -> R2 alto
-TAXA_NULO = 0.01        # chance do "agente nao conseguiu medir" (download/upload null)
-TTL_ONLINE = 90         # TTL do Redis no servidor TS
+TAXA_NULO = 0.01
+TTL_ONLINE = 90
+
+
+# ============================================================ RIG DO EDA (graficos da apresentacao)
+
+# Grafico 1: "CPU deve atingir o limite em 6.2 horas"
+EDA_LIMITE_CPU = 85.0          # linha vermelha
+EDA_SLOPE = 0.345              # %/h  (58% em t=-72h -> 92,5% em t=+28h, linha amarela)
+EDA_HORAS_ATE_LIMITE = 6.2     # a tendencia cruza 85% daqui a 6,2 h
+EDA_HORAS_RAMPA = 72.0         # o grafico mostra 72 h de leituras
+EDA_RUIDO = 1.0                # ruido (pontos percentuais) por leitura. Menor = R2 mais alto
+EDA_MIN_DIAS = 7               # historico minimo para montar os alertas do grafico 2
+
+# Grafico 2: "% de alertas criticos por componente"  -> (criticos, total) na proporcao lida do grafico
+EDA_PROPORCOES = {
+    "cpu": (3, 8),             # 37,5%
+    "disco": (1, 6),           # 16,7%
+    "gpu": (1, 2),             # 50,0%
+    "ram": (7, 22),            # 31,8%
+    "swap": (1, 6),            # 16,7%
+    "temperatura": (7, 11),    # 63,6%
+    "ventoinha": (4, 15),      # 26,7%
+}
+EDA_ESCALA = {"disco": 2, "gpu": 4, "swap": 2}   # multiplicador (so para ter mais alertas); cpu e calculado
+COMPS_EDA = tuple(EDA_PROPORCOES)                # a rig do EDA monitora esses 7
 
 
 # ============================================================ TEMPOS E HISTORICO (edite aqui)
 
-INTERVALO_RAW_S = 120          # segundos entre rodadas de metricas enviadas ao bronze (raw)
-INTERVALO_REDIS_S = 60        # segundos entre ciclos de rede (API -> Redis/MySQL) + medicoes de farm
-                              # precisa ficar abaixo do TTL_ONLINE (90s), senao as rigs piscam offline
-HISTORICO_DIAS = 7            # dias de historico antigo (0 desliga). Leve: 1 arquivo pequeno por rig por dia
+INTERVALO_RAW_S = 300
+INTERVALO_REDIS_S = 60        # precisa ficar abaixo do TTL_ONLINE (90s)
+HISTORICO_DIAS = 7
 
 
 # ============================================================ utilidades
@@ -177,14 +209,24 @@ def txt(v):
     return v.decode() if isinstance(v, (bytes, bytearray)) else str(v)
 
 
+def ligado(v):
+    """monitorado pode vir como int, bool ou bytes (BIT)."""
+    if isinstance(v, (bytes, bytearray)):
+        return any(v)
+    return bool(v)
+
+
 def agora_local():
-    """Hora de Sao Paulo (naive). Sem tzdata no Windows cai no relogio local."""
     if ZoneInfo is not None:
         try:
             return datetime.now(ZoneInfo(FUSO_COLETOR)).replace(tzinfo=None)
         except Exception:
             pass
     return datetime.now()
+
+
+def hora_cheia(dt):
+    return dt.replace(minute=0, second=0, microsecond=0)
 
 
 def horas_desde(inicio, escala=1.0, ref=None):
@@ -211,6 +253,8 @@ class Curva:
     sigma: float = 0.0
     dur1: float = 0.0
     dur2: float = 0.0
+    lookback: float = float("inf")     # ate quantas horas no passado a rampa existe (depois disso = base)
+    teto_passado: float = None         # no passado a leitura nunca passa daqui (so a rig do EDA usa)
 
 
 @dataclass
@@ -224,23 +268,28 @@ class Rig:
     limites: dict                      # componente -> (min, max)
     perfil: dict = field(default_factory=dict)
     estado: str = "normal"
-    alvos: set = field(default_factory=set)     # componentes com tendencia
-    curvas: dict = field(default_factory=dict)  # coluna -> Curva
+    alvos: set = field(default_factory=set)
+    curvas: dict = field(default_factory=dict)
     offline: bool = False
     rng_csv: random.Random = None
     rng_rede: random.Random = None
-    rng_hist: random.Random = None             # ruido do historico antigo (separado: nao mexe no backfill)
-    picos_hist: list = field(default_factory=list)  # episodios de pico do historico antigo
+    rng_hist: random.Random = None
+    picos_hist: list = field(default_factory=list)
+    eda: bool = False                                # rig que reproduz os graficos do EDA
+    eda_plano: dict = field(default_factory=dict)    # hora -> {coluna: (tipo, nivel)}
 
 
-# ============================================================ banco (SO LEITURA)
+# ============================================================ banco
 
-def carregar_rigs(empresa_id, seed):
+def abrir_banco():
     try:
-        con = mysql.connector.connect(**DB)
+        return mysql.connector.connect(**DB)
     except mysql.connector.Error as e:
         sair(f"nao consegui conectar no banco ({DB['host']}:{DB['port']}): {e}")
 
+
+def carregar_rigs(empresa_id, seed):
+    con = abrir_banco()
     cur = con.cursor()
     try:
         cur.execute(
@@ -284,7 +333,7 @@ def carregar_rigs(empresa_id, seed):
 
 def montar_rig(farm_id, sessao_id, maq_id, mac, componentes, seed):
     mac = txt(mac).strip().lower().replace("-", ":")
-    monitorados = {n for n, (mon, _, _) in componentes.items() if mon in (1, True)}
+    monitorados = {n for n, (mon, _, _) in componentes.items() if ligado(mon)}
     limites = {n: (lo, hi) for n, (_, lo, hi) in componentes.items()}
     rig = Rig(
         farm_id=farm_id,
@@ -303,7 +352,6 @@ def montar_rig(farm_id, sessao_id, maq_id, mac, componentes, seed):
 
 
 def perfil_rig(rng):
-    """Valores fixos por maquina (o que nao importa para previsao fica estavel)."""
     return {
         "freq": rng.uniform(2.2, 3.8),
         "swap_total": rng.choice([8.0, 16.0, 32.0]),
@@ -318,6 +366,134 @@ def perfil_rig(rng):
     }
 
 
+# ============================================================ componentes por rig
+
+def definir_componentes(rigs, seed, eda_id):
+    """Quais componentes cada rig monitora. Toda rig tem GPU; o resto e distribuido pela seed."""
+    ordem = sorted(rigs, key=lambda r: r.id)
+    desejado = {r.id: set(COMPONENTES_OBRIGATORIOS) for r in ordem}
+    for comp, fracao in COMPONENTES_OPCIONAIS.items():
+        rng = random.Random(f"{seed}:comp:{comp}")
+        qtd = max(1, min(len(ordem), int(round(len(ordem) * fracao))))
+        for r in rng.sample(ordem, qtd):
+            desejado[r.id].add(comp)
+    if eda_id is not None:
+        desejado[eda_id] = set(COMPS_EDA)
+    return desejado
+
+
+def forcar_limite_eda(rig):
+    lo = None
+    atual = rig.limites.get("cpu")
+    if atual and atual[0] is not None:
+        lo = atual[0]
+    if lo is None:
+        lo = LIMITES_PADRAO["cpu"][0]
+    rig.limites["cpu"] = (lo, EDA_LIMITE_CPU)
+
+
+def forcar_limites_unidade(rig):
+    for nome, lim in LIMITES_FORCADOS.items():
+        rig.limites[nome] = lim
+
+
+def aplicar_em_memoria(rigs, desejado, eda_id):
+    for r in rigs:
+        r.monitorados = set(desejado[r.id])
+        if r.id == eda_id:
+            forcar_limite_eda(r)
+
+
+def sincronizar_banco(rigs, desejado, eda_id):
+    """Grava em maquina_componente o que o mock vai gerar: monitorado 1/0, linhas que faltam e,
+    para a rig do EDA, limite_max da CPU = 85. Tudo numa transacao."""
+    con = abrir_banco()
+    cur = con.cursor()
+    atualizadas = inseridas = 0
+    try:
+        cur.execute("SELECT id, LOWER(nome) FROM componente")
+        ids_comp = {txt(n).strip(): int(i) for i, n in cur.fetchall()}
+        for nome in LIMITES_PADRAO:
+            if nome not in ids_comp:
+                print(f"AVISO: componente '{nome}' nao existe na tabela componente: ignorado.")
+
+        cur.execute("SELECT COALESCE(MAX(id), 0) FROM maquina_componente")
+        prox = int(cur.fetchone()[0]) + 1
+
+        ids = [r.id for r in rigs]
+        marcadores = ",".join(["%s"] * len(ids))
+        cur.execute(
+            f"SELECT id, id_maquina, id_componente, monitorado, limite_min, limite_max "
+            f"FROM maquina_componente WHERE id_maquina IN ({marcadores})",
+            ids,
+        )
+        existentes = {}
+        for rid, id_maq, id_comp, mon, lo, hi in cur.fetchall():
+            existentes[(id_maq, id_comp)] = (rid, mon, lo, hi)
+
+        for r in rigs:
+            for nome, (lo_pad, hi_pad) in LIMITES_PADRAO.items():
+                cid = ids_comp.get(nome)
+                if cid is None:
+                    continue
+                quer = 1 if nome in desejado[r.id] else 0
+                eda_cpu = (r.id == eda_id and nome == "cpu")
+                ex = existentes.get((r.id, cid))
+
+                if ex is None:
+                    if not quer:
+                        continue
+                    hi_novo = EDA_LIMITE_CPU if eda_cpu else hi_pad
+                    cur.execute(
+                        "INSERT INTO maquina_componente "
+                        "(id, id_maquina, id_componente, limite_max, limite_min, monitorado) "
+                        "VALUES (%s, %s, %s, %s, %s, %s)",
+                        (prox, r.id, cid, hi_novo, lo_pad, 1),
+                    )
+                    prox += 1
+                    inseridas += 1
+                    continue
+
+                rid, mon, lo, hi = ex
+                sets, vals = [], []
+                if ligado(mon) != bool(quer):
+                    sets.append("monitorado = %s")
+                    vals.append(quer)
+                forcado = LIMITES_FORCADOS.get(nome) if quer else None
+                if forcado:
+                    f_lo, f_hi = forcado
+                    if lo is None or float(lo) != f_lo:
+                        sets.append("limite_min = %s")
+                        vals.append(f_lo)
+                    if hi is None or float(hi) != f_hi:
+                        sets.append("limite_max = %s")
+                        vals.append(f_hi)
+                elif quer and lo is None:
+                    sets.append("limite_min = %s")
+                    vals.append(lo_pad)
+                if eda_cpu:
+                    if hi is None or float(hi) != EDA_LIMITE_CPU:
+                        sets.append("limite_max = %s")
+                        vals.append(EDA_LIMITE_CPU)
+                elif quer and hi is None and not forcado:
+                    sets.append("limite_max = %s")
+                    vals.append(hi_pad)
+                if sets:
+                    cur.execute(
+                        f"UPDATE maquina_componente SET {', '.join(sets)} WHERE id = %s",
+                        vals + [rid],
+                    )
+                    atualizadas += 1
+        con.commit()
+    except mysql.connector.Error:
+        con.rollback()
+        raise
+    finally:
+        cur.close()
+        con.close()
+    return atualizadas, inseridas
+
+
 # ============================================================ curvas
 
 def limites_coluna(col, componente, lim):
@@ -330,7 +506,7 @@ def limites_coluna(col, componente, lim):
 
 
 def segmento(c, t, v_ini, slope):
-    """Um ciclo: sobe -> segura no pico -> recupera devagar (reta longa) -> descansa."""
+    """Um ciclo: sobe -> segura no pico -> recupera -> descansa."""
     d_sub = max((c.pico - v_ini) / slope, 0.0)
     d_rec = max((c.pico - c.base) / c.rec, 0.0)
     dur = d_sub + c.hold + d_rec + c.rest
@@ -347,13 +523,10 @@ def segmento(c, t, v_ini, slope):
 
 
 def plano_coluna(col, componente, lim, estado, horas_hist, rng):
-    """
-    Curva de UMA metrica em funcao do tempo t (horas; t=0 e o inicio da execucao,
-    t<0 e o passado do backfill). Backfill e ao vivo seguem a MESMA curva.
-    """
+    """Curva de UMA metrica em funcao do tempo t (horas; t=0 e o inicio da execucao)."""
     lo, hi, teto, piso = limites_coluna(col, componente, lim)
-    teto_p = teto * 0.985                       # pico abaixo do teto
-    folga = max(teto_p / hi - 1.0, 0.01)        # quanto da pra passar do limite
+    teto_p = teto * 0.985
+    folga = max(teto_p / hi - 1.0, 0.01)
 
     baixo = max(lo * 1.3, hi * 0.30)
     topo = max(baixo, hi * 0.45)
@@ -377,18 +550,39 @@ def plano_coluna(col, componente, lim, estado, horas_hist, rng):
         v0 = hi * (1 - MARGEM_ATENCAO) - slope * t_atencao
         pico = hi * (1 + folga * rng.uniform(0.5, 0.9))
 
-    # o historico inteiro cabe acima do piso; abaixo de 0,6% do limite/h o Gold chama de "estavel"
     slope = max(min(slope, (v0 - piso) / (horas_hist + 1)), hi * SLOPE_MIN)
-    # o ciclo descansa onde o historico comecou (sem degrau entre passado e futuro)
     base = max(piso * 1.05, min(base, v0 - slope * horas_hist))
 
     c = Curva(
         hi=hi, teto=teto, piso=piso, base=base, v0=v0, slope=slope, pico=pico,
-        hold=0.0,                                  # sem patamar no pico: plano = "estavel" no KPI do Gold
-        rec=(pico - base) / 0.2,                   # queda seca (~12 min): nao fica 'virando' acima do limite
+        hold=0.0,
+        rec=(pico - base) / 0.2,
         rest=rng.uniform(1, 3),
         slope2=hi * rng.uniform(0.014, 0.025),
         sigma=hi * SIGMA_ALVO,
+    )
+    c.dur1 = segmento(c, 0, c.v0, c.slope)[1]
+    c.dur2 = segmento(c, 0, c.base, c.slope2)[1]
+    return c
+
+
+def curva_eda_cpu(lim_db, rng):
+    """CPU da rig do EDA: reta de ~58% (t=-72h) ate ~82,9% (agora), cruzando 85% em +6,2 h."""
+    lo_db = lim_db[0] if lim_db else None
+    lo, hi, teto, piso = limites_coluna("cpu_percent", "cpu", (lo_db, EDA_LIMITE_CPU))
+    slope = EDA_SLOPE
+    v0 = hi - slope * EDA_HORAS_ATE_LIMITE            # valor de "agora" = 82,86%
+    base = v0 - slope * EDA_HORAS_RAMPA               # valor 72 h atras = 58,0%
+    pico = min(teto * 0.985, hi + 12.0)               # depois de estourar continua subindo ate ~97%
+    c = Curva(
+        hi=hi, teto=teto, piso=piso, base=base, v0=v0, slope=slope, pico=pico,
+        hold=0.0,
+        rec=(pico - base) / 0.2,
+        rest=rng.uniform(1, 3),
+        slope2=hi * rng.uniform(0.014, 0.025),
+        sigma=EDA_RUIDO,
+        lookback=EDA_HORAS_RAMPA,
+        teto_passado=hi - 0.01,                       # no passado a leitura encosta no limite, nao passa
     )
     c.dur1 = segmento(c, 0, c.v0, c.slope)[1]
     c.dur2 = segmento(c, 0, c.base, c.slope2)[1]
@@ -399,7 +593,7 @@ def valor_curva(c, t):
     if c.slope <= 0:
         return c.base
     if t < 0:
-        return c.v0 + c.slope * t
+        return c.v0 + c.slope * max(t, -c.lookback)
     if t < c.dur1:
         return segmento(c, t, c.v0, c.slope)[0]
     t = (t - c.dur1) % c.dur2
@@ -408,7 +602,10 @@ def valor_curva(c, t):
 
 def valor_no_tempo(c, t, rng):
     v = valor_curva(c, t) + rng.gauss(0, c.sigma)
-    return max(c.piso * 0.9, min(v, c.teto))
+    v = max(c.piso * 0.9, min(v, c.teto))
+    if t < 0 and c.teto_passado is not None:
+        v = min(v, c.teto_passado)
+    return v
 
 
 def sortear_estados(n, mix, rng):
@@ -426,14 +623,12 @@ def sortear_estados(n, mix, rng):
 
 
 def sortear_estados_por_farm(rigs, mix, seed):
-    """Aplica o mix DENTRO de cada farm, para todas receberem alertas/criticidade.
-    Antes o sorteio era global e a farm de id menor podia ficar com tudo. Continua deterministico
-    pela seed. Cada farm com 1+ rig recebe pelo menos 1 rig fora do 'normal'."""
+    """Aplica o mix DENTRO de cada farm. Cada farm com 1+ rig recebe pelo menos 1 rig fora do 'normal'."""
     por_farm = {}
     for r in rigs:
         por_farm.setdefault(r.farm_id, []).append(r)
 
-    ordem_garantia = sorted(mix, key=lambda e: -mix[e])      # estado de maior fracao do mix
+    ordem_garantia = sorted(mix, key=lambda e: -mix[e])
     resultado = {}
     for farm_id, grupo in sorted(por_farm.items()):
         estados = sortear_estados(len(grupo), mix, random.Random(f"{seed}:estados:{farm_id}"))
@@ -460,10 +655,25 @@ def preparar_rig(rig, estado, horas_hist, seed):
         rig.curvas[col] = plano_coluna(col, comp, rig.limites.get(comp), est, horas_hist, rng)
 
 
+def preparar_eda(rig, horas_hist, seed):
+    """Rig do EDA: CPU na rampa do grafico 1; todos os outros componentes ficam na base
+    (os alertas deles vem do historico planejado, para bater com o grafico 2)."""
+    rng = random.Random(f"{seed}:edaplano:{rig.id}")
+    forcar_limite_eda(rig)
+    rig.estado = "rising"
+    rig.alvos = {"cpu"}
+    rig.curvas = {}
+    for comp in sorted(rig.monitorados & set(PRIMARIA)):
+        col = PRIMARIA[comp]
+        if comp == "cpu":
+            rig.curvas[col] = curva_eda_cpu(rig.limites.get("cpu"), rng)
+        else:
+            rig.curvas[col] = plano_coluna(col, comp, rig.limites.get(comp), "normal", horas_hist, rng)
+
+
 # ============================================================ rede (acoplada a pressao da maquina)
 
 def pressao(rig, t):
-    """Quao perto do limite a maquina esta (0.4 = tranquila, >1.0 = estourou)."""
     razoes = []
     for comp in rig.alvos:
         cv = rig.curvas[PRIMARIA[comp]]
@@ -472,12 +682,10 @@ def pressao(rig, t):
 
 
 def fator_degradacao(rig, t):
-    """0 = rede saudavel ... 1 = rede critica, conforme a pressao da maquina."""
     return min(1.0, max(0.0, (pressao(rig, t) - 0.80) / 0.25))
 
 
 def qualidade_rede(rig, t, rng):
-    """Latencia/jitter/perda sobem e a vazao cai conforme a maquina aperta."""
     x = fator_degradacao(rig, t)
     pf = rig.perfil
     lat = pf["lat_base"] + x * pf["lat_pico"] + rng.gauss(0, 1.5 + 6 * x)
@@ -498,9 +706,10 @@ def qualidade_rede(rig, t, rng):
 
 def gerar_linha(rig, ts, t, rng=None, antigo=False, picos_ativos=None):
     """
-    Modo normal (antigo=False): igual ao de sempre (backfill 24h e ao vivo).
-    Modo historico antigo (antigo=True): cada componente descansa na base e, durante um
-    episodio de pico (picos_ativos = {coluna: valor}), passa do limite_max.
+    Modo normal (antigo=False): backfill 24h e ao vivo.
+    Modo historico antigo (antigo=True): cada componente descansa na base, exceto:
+      - picos_ativos {coluna: (tipo, nivel)}: tipo 'crit' (acima do limite) ou 'att' (a menos de 10%);
+      - rampa com lookback (rig do EDA): segue a reta enquanto estiver dentro da janela.
     """
     rng = rng if rng is not None else rig.rng_csv
     g = rng.gauss
@@ -514,21 +723,28 @@ def gerar_linha(rig, ts, t, rng=None, antigo=False, picos_ativos=None):
     if antigo:
         v = {}
         for col, cv in rig.curvas.items():
-            if picos_ativos and col in picos_ativos:
-                val = picos_ativos[col] + rng.gauss(0, cv.hi * 0.01)
-                v[col] = min(cv.teto, max(val, cv.hi * 1.003))
+            alerta = picos_ativos.get(col) if picos_ativos else None
+            if alerta:
+                tipo, nivel = alerta
+                val = nivel + rng.gauss(0, cv.hi * 0.004)
+                if tipo == "crit":
+                    v[col] = min(cv.teto, max(val, cv.hi * 1.004))
+                else:
+                    v[col] = min(cv.hi * 0.995, max(val, cv.hi * 0.905))
+            elif cv.slope > 0 and cv.lookback != float("inf") and t >= -cv.lookback:
+                v[col] = valor_no_tempo(cv, t, rng)
             else:
                 val = cv.base + rng.gauss(0, cv.hi * SIGMA_NORMAL)
                 v[col] = max(cv.piso * 0.9, min(val, cv.teto))
     else:
         v = {col: valor_no_tempo(cv, t, rng) for col, cv in rig.curvas.items()}
 
-    if "cpu" in mon:
+    if "cpu" in mon and "cpu_percent" in v:
         c["cpu_percent"] = f"{v['cpu_percent']:.2f}"
         c["cpu_frequency"] = f"{max(1.0, pf['freq'] + g(0, 0.03)):.2f}"
-    if "ram" in mon:
+    if "ram" in mon and "ram_percent" in v:
         c["ram_percent"] = f"{v['ram_percent']:.2f}"
-    if "swap" in mon:
+    if "swap" in mon and "swap_memory_percent" in v:
         pct = v["swap_memory_percent"]
         c["swap_memory_total"] = f"{pf['swap_total']:.2f}"
         c["swap_memory_used"] = f"{pf['swap_total'] * pct / 100:.2f}"
@@ -537,13 +753,14 @@ def gerar_linha(rig, ts, t, rng=None, antigo=False, picos_ativos=None):
         q = qualidade_rede(rig, t, rng)
         c["upload_speed"] = f"{q['upload']:.2f}"
         c["download_speed"] = f"{q['download']:.2f}"
-    if "temperatura" in mon:
+    if "temperatura" in mon and "temperature" in v:
         c["temperature"] = f"{v['temperature']:.2f}"
-    if "ventoinha" in mon:
-        c["fans_speed"] = str(int(v["fans_speed"]))
-    if "disco" in mon:
+    if "ventoinha" in mon and "fans_speed" in v:
+        c["fans_speed"] = f"{v['fans_speed']:.2f}"
+    if "disco" in mon and "disk" in v:
         c["disk"] = f"{v['disk']:.2f}"
-    if "gpu" in mon:
+    if "gpu" in mon and "gpu_usage" in v:
+        # o coletor real grava as colunas de GPU como lista Python: "[valor]"
         gpu = v["gpu_usage"]
         c["gpu_usage"] = f"[{gpu:.2f}]"
         c["gpu_energy"] = f"[{60 + gpu * 2.4 + g(0, 2):.2f}]"
@@ -562,8 +779,7 @@ def gerar_csv(rig, instantes, inicio, escala):
 
 
 def instantes_backfill(agora, horas, linhas_por_hora):
-    """Linhas igualmente espacadas a partir de uma hora cheia: todo bucket horario fica completo."""
-    inicio_h = agora.replace(minute=0, second=0, microsecond=0) - timedelta(hours=horas - 1)
+    inicio_h = hora_cheia(agora) - timedelta(hours=horas - 1)
     passo = 3600.0 / max(linhas_por_hora, 1)
     out, i = [], 0
     while True:
@@ -572,8 +788,6 @@ def instantes_backfill(agora, horas, linhas_por_hora):
             break
         out.append(ts)
         i += 1
-    # a grade de 15 em 15 min deixava a ultima leitura ate 15 min no passado (> MINUTOS_OFFLINE da ETL
-    # = rig offline). A ultima linha agora e SEMPRE o momento em que o script rodou.
     agora_s = agora.replace(microsecond=0)
     if not out or out[-1] < agora_s:
         out.append(agora_s)
@@ -586,7 +800,6 @@ def instantes_ao_vivo(ultimo, agora, linhas):
 
 
 def chave_s3(empresa_id, mac, when):
-    # o raw2trusted exige: metrics/AAAA/MM/DD/<empresa>-<...>.csv
     return (f"metrics/{when:%Y}/{when:%m}/{when:%d}/"
             f"{empresa_id}-{when:%Y-%m-%d_%H-%M-%S}-{mac.replace(':', '-')}.csv")
 
@@ -627,11 +840,10 @@ def enviar_rodada(s3, args, rigs, inicio, ultimo, numero, backfill):
     return when
 
 
-# ============================================================ historico antigo (picos garantidos)
+# ============================================================ historico antigo
 
 def planejar_picos(rig, ini_hist, ultimo_pico, picos_max, seed):
-    """Sorteia de 1 a picos_max episodios de pico (dia + hora + componente) no historico antigo.
-    Independe do estado da rig: uma rig 'normal' tambem tem seu pico, so que la no passado."""
+    """1 a picos_max episodios de pico (dia + hora + componente) para rigs comuns."""
     cols = sorted(rig.curvas)
     if not cols:
         return []
@@ -653,32 +865,137 @@ def planejar_picos(rig, ini_hist, ultimo_pico, picos_max, seed):
         col = rng.choice(cols)
         cv = rig.curvas[col]
         folga = max(cv.teto * 0.985 / cv.hi - 1.0, 0.01)
-        valor = cv.hi * (1 + folga * rng.uniform(0.15, 0.9))   # de "estourou pouco" a "estourou muito"
+        valor = cv.hi * (1 + folga * rng.uniform(0.15, 0.9))
         picos.append({"col": col, "inicio": inicio,
                       "fim": inicio + timedelta(hours=dur), "valor": valor})
     return picos
+
+
+def n_horas_rampa_cpu(hi):
+    """Quantas horas a rampa da CPU (do grafico 1) ja passa em 'atencao' (>= 90% do limite)."""
+    v0 = hi - EDA_SLOPE * EDA_HORAS_ATE_LIMITE
+    t_ini = (hi * (1 - MARGEM_ATENCAO) - v0) / EDA_SLOPE      # negativo
+    return max(0, int(round(-t_ini)))
+
+
+def dividir(n, rng):
+    """Quebra n horas em corridas de 1 a 3 horas seguidas."""
+    out = []
+    while n > 0:
+        tam = min(n, rng.randint(1, 3))
+        out.append(tam)
+        n -= tam
+    return out
+
+
+def achar_vaga(n, tam, ocupado, rng):
+    if n < tam:
+        return None
+    for margem in (1, 0):                      # primeiro tenta deixar 1 h de folga entre corridas
+        for _ in range(300):
+            ini = rng.randrange(0, n - tam + 1)
+            faixa = range(max(0, ini - margem), min(n, ini + tam + margem))
+            if not any(j in ocupado for j in faixa):
+                return ini
+    for ini in range(0, n - tam + 1):
+        if not any(j in ocupado for j in range(ini, ini + tam)):
+            return ini
+    return None
+
+
+def planejar_eda(rig, ini_hist, ultimo_pico, agora, seed):
+    """
+    Monta, no historico antigo, as horas de alerta (atencao/critico) de cada componente da rig do EDA
+    para a proporcao de criticos bater com o grafico 2. Cada hora de alerta tem todas as leituras do
+    mesmo tipo (atencao: entre 90% e 100% do limite; critico: acima do limite).
+    A CPU conta tambem as horas de 'atencao' que a propria rampa do grafico 1 ja produz
+    e so recebe alertas ANTES da janela de 72 h (para nao sujar a reta).
+    Retorna (plano, esperado) com plano = {hora: {coluna: (tipo, nivel)}} e
+    esperado = {componente: (criticos, atencao)}.
+    """
+    rng = random.Random(f"{seed}:eda:{rig.id}")
+    horas = []
+    h = ini_hist
+    while h <= ultimo_pico:
+        horas.append(h)
+        h += timedelta(hours=1)
+    corte_cpu = hora_cheia(agora) - timedelta(hours=int(EDA_HORAS_RAMPA) + 1)
+
+    plano, esperado = {}, {}
+    for comp, (crit, total) in EDA_PROPORCOES.items():
+        col = PRIMARIA[comp]
+        cv = rig.curvas.get(col)
+        if cv is None:
+            continue
+        rampa = 0
+        if comp == "cpu":
+            rampa = n_horas_rampa_cpu(cv.hi)
+            k = max(1, -(-rampa // (total - crit)))            # teto da divisao
+            n_crit = crit * k
+            n_att = max(0, (total - crit) * k - rampa)
+        else:
+            k = EDA_ESCALA.get(comp, 1)
+            n_crit, n_att = crit * k, (total - crit) * k
+        esperado[comp] = (n_crit, n_att + rampa)
+
+        disp = [x for x in horas if comp != "cpu" or x <= corte_cpu]
+        ocupado = set()
+        folga = max(cv.teto * 0.985 / cv.hi - 1.0, 0.01)
+        for tipo, qtd in (("crit", n_crit), ("att", n_att)):
+            for tam in dividir(qtd, rng):
+                ini = achar_vaga(len(disp), tam, ocupado, rng)
+                if ini is None:
+                    continue
+                for j in range(ini, ini + tam):
+                    ocupado.add(j)
+                    if tipo == "crit":
+                        nivel = cv.hi * (1 + folga * rng.uniform(0.2, 0.85))
+                    else:
+                        nivel = cv.hi * rng.uniform(0.93, 0.985)
+                    plano.setdefault(disp[j], {})[col] = (tipo, nivel)
+    return plano, esperado
 
 
 def gerar_csv_historico(rig, instantes, inicio):
     linhas = [";".join(CSV_COLUMNS)]
     for ts in instantes:
         t = horas_desde(inicio, 1.0, ref=ts)
-        ativos = {p["col"]: p["valor"] for p in rig.picos_hist if p["inicio"] <= ts < p["fim"]}
+        ativos = {p["col"]: ("crit", p["valor"]) for p in rig.picos_hist if p["inicio"] <= ts < p["fim"]}
+        if rig.eda_plano:
+            ativos.update(rig.eda_plano.get(hora_cheia(ts), {}))
         linhas.append(gerar_linha(rig, ts.strftime("%Y-%m-%d %H:%M:%S"), t,
                                   rng=rig.rng_hist, antigo=True, picos_ativos=ativos))
     return ("\n".join(linhas) + "\n").encode("utf-8")
 
 
+def relatorio_eda(rig, esperado):
+    cont = Counter()
+    for dia in rig.eda_plano.values():
+        for col, (tipo, _) in dia.items():
+            cont[(COMP_POR_COL[col], tipo)] += 1
+    print(f"           --- rig {rig.id} (EDA): horas de alerta no historico (CPU inclui a rampa) ---")
+    for comp, (crit_t, total_t) in EDA_PROPORCOES.items():
+        if comp not in esperado:
+            continue
+        crit = cont[(comp, "crit")]
+        att = cont[(comp, "att")]
+        if comp == "cpu":
+            att += n_horas_rampa_cpu(rig.curvas[PRIMARIA["cpu"]].hi)
+        tot = crit + att
+        pct = 100.0 * crit / tot if tot else 0.0
+        print(f"           {comp:<12} critico {crit:>3} | atencao {att:>3} | "
+              f"{pct:5.1f}% critico (grafico: {100.0 * crit_t / total_t:5.1f}%)")
+
+
 def enviar_historico(s3, args, rigs, inicio):
-    """Historico antigo, enviado UMA vez na partida: 1 arquivo pequeno por rig por dia.
-    Termina antes do backfill de 24h, entao nao interfere na regressao/previsao do Gold.
-    A chave e deterministica: rodar de novo no mesmo dia sobrescreve em vez de duplicar."""
+    """Historico antigo, enviado UMA vez na partida: 1 arquivo por rig por dia.
+    Termina antes do backfill de 24h. Chave deterministica: rodar de novo no mesmo dia sobrescreve."""
     t0 = time.monotonic()
     agora = agora_local()
     hoje = agora.replace(hour=0, minute=0, second=0, microsecond=0)
-    inicio_bf = agora.replace(minute=0, second=0, microsecond=0) - timedelta(hours=args.trend_hours - 1)
+    inicio_bf = hora_cheia(agora) - timedelta(hours=args.trend_hours - 1)
     ini_hist = hoje - timedelta(days=args.historico_dias)
-    passo = timedelta(hours=1) / 2      # 2 linhas por hora: historico leve para a ETL
+    passo = timedelta(hours=1) / max(1, args.linhas_hora_hist)
 
     instantes, ts = [], ini_hist
     while ts < inicio_bf:
@@ -693,8 +1010,16 @@ def enviar_historico(s3, args, rigs, inicio):
         por_dia.setdefault(ts.date(), []).append(ts)
 
     ultimo_pico = inicio_bf - timedelta(hours=1)
+    esperado_eda = None
     for rig in rigs:
-        rig.picos_hist = planejar_picos(rig, ini_hist, ultimo_pico, 3, args.seed)   # 1 a 3 picos por rig
+        rig.picos_hist, rig.eda_plano = [], {}
+        if rig.eda and args.historico_dias >= EDA_MIN_DIAS:
+            rig.eda_plano, esperado_eda = planejar_eda(rig, ini_hist, ultimo_pico, agora, args.seed)
+        else:
+            if rig.eda:
+                print(f"AVISO: rig {rig.id} (EDA) precisa de --historico-dias >= {EDA_MIN_DIAS} para "
+                      f"montar o grafico de alertas; usando picos aleatorios.")
+            rig.picos_hist = planejar_picos(rig, ini_hist, ultimo_pico, 3, args.seed)
 
     jobs = []
     for rig in rigs:
@@ -721,6 +1046,9 @@ def enviar_historico(s3, args, rigs, inicio):
           f"| {time.monotonic() - t0:.1f}s", flush=True)
 
     for rig in rigs:
+        if rig.eda_plano:
+            relatorio_eda(rig, esperado_eda)
+            continue
         if not rig.picos_hist:
             print(f"           rig {rig.id:>2}: SEM pico historico (sem componente monitorado com limite)")
             continue
@@ -747,7 +1075,7 @@ def post_json(url, corpo, timeout=5):
 def montar_corpo_rede(rig, t):
     rng = rig.rng_rede
     q = qualidade_rede(rig, t, rng)
-    sem_medida = rng.random() < TAXA_NULO     # agente nao conseguiu medir -> null (a API aceita)
+    sem_medida = rng.random() < TAXA_NULO
     return {
         "macAddress": rig.mac.upper(),
         "ipAddress": rig.ip,
@@ -775,7 +1103,6 @@ def sujar_registro(registro, rng):
 
 
 def registro_farm(farm_id, rigs_farm, t, rng, seed):
-    """Medicao da farm: piora conforme a media de degradacao das rigs dela."""
     pf = random.Random(f"{seed}:farmperfil:{farm_id}")
     base_pool, base_dns, base_gw = pf.uniform(100, 220), pf.uniform(8, 25), pf.uniform(6, 20)
     x = sum(fator_degradacao(r, t) for r in rigs_farm) / len(rigs_farm)
@@ -789,7 +1116,6 @@ def registro_farm(farm_id, rigs_farm, t, rng, seed):
 
 
 def enviar_medicoes(s3, rigs, args, t):
-    """Um JSON por farm no bronze, no mesmo formato do gerador antigo de medicoes."""
     farms = {}
     for r in rigs:
         farms.setdefault(r.farm_id, []).append(r)
@@ -826,7 +1152,7 @@ def ciclo_rede(s3, rigs, args, inicio, numero, vistos):
         try:
             status, texto = post_json(url, corpo)
             return rig, status, texto
-        except Exception as erro:       # API fora do ar, timeout...
+        except Exception as erro:
             return rig, None, f"{type(erro).__name__}: {erro}"
 
     with ThreadPoolExecutor(args.workers) as ex:
@@ -909,43 +1235,51 @@ def parse_args():
     p.add_argument("--api-url", default=API_URL,
                    help="URL do servidor TypeScript (padrao http://localhost:3000)")
     p.add_argument("--trend-hours", type=int, default=24,
-                   help="horas de historico (minimo 6 para o Gold prever; 24 = R2 mais firme)")
+                   help="horas de backfill (minimo 6 para o Gold prever; 24 = R2 mais firme)")
     p.add_argument("--linhas-hora", type=int, default=4, help="linhas por hora no backfill")
+    p.add_argument("--linhas-hora-hist", type=int, default=4,
+                   help="linhas por hora no historico antigo (4 = mesma densidade do backfill)")
     p.add_argument("--linhas-arquivo", type=int, default=4, help="linhas por arquivo ao vivo")
     p.add_argument("--interval", type=int, default=INTERVALO_RAW_S,
-                   help=f"segundos entre rodadas de metricas enviadas ao raw (padrao {INTERVALO_RAW_S}, variavel INTERVALO_RAW_S)")
+                   help=f"segundos entre rodadas de metricas (padrao {INTERVALO_RAW_S})")
     p.add_argument("--rede-intervalo", type=int, default=INTERVALO_REDIS_S,
-                   help=f"segundos entre ciclos de rede: API/Redis + medicoes de farm "
-                        f"(padrao {INTERVALO_REDIS_S}, variavel INTERVALO_REDIS_S; TTL do Redis = {TTL_ONLINE}s)")
+                   help=f"segundos entre ciclos de rede (padrao {INTERVALO_REDIS_S}; TTL do Redis = {TTL_ONLINE}s)")
     p.add_argument("--historico-dias", type=int, default=HISTORICO_DIAS,
-                   help=f"dias de historico antigo com pico garantido por rig (padrao {HISTORICO_DIAS}, 0 desliga)")
+                   help=f"dias de historico antigo (padrao {HISTORICO_DIAS}, 0 desliga; EDA exige >= {EDA_MIN_DIAS})")
     p.add_argument("--sujeira", type=float, default=0.0,
-                   help="fracao das medicoes de farm enviadas sujas (nulo/texto/outlier). Ex.: 0.2")
+                   help="fracao das medicoes de farm enviadas sujas. Ex.: 0.2")
     p.add_argument("--time-scale", type=float, default=1.0,
                    help="acelera a tendencia ao vivo (60 = 1 min real vale 1 h). Distorce previsoes.")
     p.add_argument("--mix", default=",".join(f"{k}={v}" for k, v in MIX_PADRAO.items()),
-                   help="fracao de maquinas por estado, ex.: rising=0.35,attention=0.2,critical=0.15")
+                   help="fracao de maquinas por estado")
     p.add_argument("--estado", action="append", default=[], metavar="ID=ESTADO",
-                   help="forca o estado de uma maquina (repita a flag). Ex.: --estado 3=critical")
+                   help="forca o estado de uma maquina. Ex.: --estado 3=critical")
     p.add_argument("--offline", default="", help="ids de maquinas offline, ex.: 5,9")
-    p.add_argument("--seed", type=int, default=42, help="mesma seed = mesmos estados para todo mundo")
+    p.add_argument("--rig-eda", type=int, default=None,
+                   help="id da rig que reproduz os graficos do EDA (padrao: primeira rig da empresa)")
+    p.add_argument("--sem-eda", action="store_true", help="nenhuma rig especial do EDA")
+    p.add_argument("--sem-banco", action="store_true",
+                   help="NAO escreve em maquina_componente (monitorado/limites); so o mock muda")
+    p.add_argument("--seed", type=int, default=42, help="mesma seed = mesmos estados/componentes")
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--once", action="store_true", help="historico + 1 ciclo de rede e encerra")
     p.add_argument("--sem-rede", action="store_true")
     p.add_argument("--sem-metricas", action="store_true")
     p.add_argument("--dry-run", action="store_true",
-                   help="nao usa AWS nem API: grava os CSVs em ./mock_saida")
+                   help="nao usa AWS, API nem escreve no banco: grava os CSVs em ./mock_saida")
     return p.parse_args()
 
 
-def descrever(rig, escala=1.0):
+def descrever(rig):
     alvos = ", ".join(
         f"{c} {valor_curva(rig.curvas[PRIMARIA[c]], 0):.1f}/{rig.curvas[PRIMARIA[c]].hi:.0f}"
-        for c in sorted(rig.alvos)
+        for c in sorted(rig.alvos) if PRIMARIA.get(c) in rig.curvas
     ) or "-"
+    comps = " ".join(SIGLAS[c] for c in ORDEM_COMPONENTES if c in rig.monitorados)
     off = " OFFLINE" if rig.offline else ""
+    eda = " <- EDA" if rig.eda else ""
     return (f"rig {rig.id:>2} | farm {rig.farm_id} sessao {rig.sessao_id} | {rig.mac} | "
-            f"{rig.estado:<9} | {alvos}{off}")
+            f"{rig.estado:<9} | {alvos}{off}{eda}\n         componentes: {comps}")
 
 
 def main():
@@ -959,6 +1293,7 @@ def main():
         print("trend-hours < 6: o Gold nao consegue prever. Usando 6.")
         args.trend_hours = 6
     args.linhas_hora = max(1, args.linhas_hora)
+    args.linhas_hora_hist = max(1, args.linhas_hora_hist)
     args.linhas_arquivo = max(1, args.linhas_arquivo)
     args.historico_dias = max(0, args.historico_dias)
     if args.time_scale > 2:
@@ -970,7 +1305,7 @@ def main():
     # ---------- preflight
     if not DB["database"]:
         sair("DB_DATABASE nao configurado no .env")
-    usa_s3 = not args.dry_run          # metricas e medicoes de farm vao para o bronze
+    usa_s3 = not args.dry_run
     if usa_s3 and not BUCKET:
         sair("AWS_BUCKET_BRONZE nao configurado no .env")
 
@@ -978,12 +1313,47 @@ def main():
     rigs, colunas_rede = carregar_rigs(args.empresa_id, args.seed)
     if not rigs:
         sair(f"nenhuma maquina encontrada para a empresa {args.empresa_id}. Rode o INSERT de seed primeiro.")
-
     por_id = {r.id: r for r in rigs}
+
+    # ---------- rig do EDA
+    eda_id = None
+    if not args.sem_eda:
+        eda_id = args.rig_eda if args.rig_eda is not None else rigs[0].id
+        if eda_id not in por_id:
+            sair(f"--rig-eda {eda_id}: maquina inexistente na empresa {args.empresa_id} ({sorted(por_id)})")
+
+    # ---------- componentes monitorados por rig (GPU em todas + distribuicao dos demais)
+    desejado = definir_componentes(rigs, args.seed, eda_id)
+    gravar_banco = not (args.sem_banco or args.dry_run)
+    if gravar_banco:
+        try:
+            atualizadas, inseridas = sincronizar_banco(rigs, desejado, eda_id)
+            print(f"banco: maquina_componente -> {atualizadas} linhas atualizadas, {inseridas} criadas.")
+            rigs, colunas_rede = carregar_rigs(args.empresa_id, args.seed)   # usa exatamente o que ficou no banco
+            por_id = {r.id: r for r in rigs}
+        except mysql.connector.Error as e:
+            print(f"AVISO: nao consegui gravar em maquina_componente ({e}). "
+                  f"O mock segue, mas o ETL/dashboard NAO vao ver os componentes novos.")
+            aplicar_em_memoria(rigs, desejado, eda_id)
+    else:
+        aplicar_em_memoria(rigs, desejado, eda_id)
+        if not args.dry_run:
+            print("AVISO: --sem-banco: o banco nao foi alterado; o ETL/dashboard seguem com os componentes do banco.")
+
+    for r in rigs:
+        forcar_limites_unidade(r)
+        r.eda = (r.id == eda_id)
+        if r.eda:
+            forcar_limite_eda(r)
+
     sem_comp = [r.id for r in rigs if not (r.monitorados & set(PRIMARIA))]
     if sem_comp:
         print(f"AVISO: rigs sem componente monitorado com limite (sem curva): {sem_comp}")
+    sem_gpu = [r.id for r in rigs if "gpu" not in r.monitorados]
+    if sem_gpu:
+        print(f"AVISO: rigs SEM gpu monitorada (componente 'GPU' ausente no banco?): {sem_gpu}")
 
+    # ---------- estados e curvas
     estados = sortear_estados_por_farm(rigs, mix, args.seed)
     for rig in rigs:
         preparar_rig(rig, estados[rig.id], args.trend_hours, args.seed)
@@ -995,7 +1365,12 @@ def main():
             sair(f"--estado invalido: '{item}' (use ID=ESTADO)")
         if rid not in por_id or est not in ESTADOS:
             sair(f"--estado invalido: '{item}' (maquinas: {sorted(por_id)}; estados: {', '.join(ESTADOS)})")
+        if por_id[rid].eda:
+            print(f"AVISO: rig {rid} e a rig do EDA: o estado forcado foi ignorado.")
+            continue
         preparar_rig(por_id[rid], est, args.trend_hours, args.seed)
+    if eda_id is not None:
+        preparar_eda(por_id[eda_id], args.trend_hours, args.seed)
     for rid in parse_ids(args.offline):
         if rid in por_id:
             por_id[rid].offline = True
@@ -1012,7 +1387,14 @@ def main():
     for fid in sorted({r.farm_id for r in rigs}):
         cf = Counter(r.estado for r in rigs if r.farm_id == fid)
         print(f"  farm {fid}: " + ", ".join(f"{e}={cf.get(e, 0)}" for e in ESTADOS))
-    print("Componentes monitorados: " + ", ".join(sorted(set().union(*(r.monitorados for r in rigs)))))
+    por_comp = Counter(c for r in rigs for c in r.monitorados)
+    print("Rigs por componente: " + ", ".join(
+        f"{SIGLAS.get(c, c)}={por_comp.get(c, 0)}" for c in ORDEM_COMPONENTES))
+    if eda_id is not None:
+        cv = por_id[eda_id].curvas[PRIMARIA["cpu"]]
+        print(f"Rig do EDA: rig {eda_id} | CPU {valor_curva(cv, -EDA_HORAS_RAMPA):.1f}% (-72h) -> "
+              f"{valor_curva(cv, 0):.1f}% (agora), limite {cv.hi:.0f}%, "
+              f"cruza em ~{(cv.hi - valor_curva(cv, 0)) / cv.slope:.1f} h")
     print(f"Tempos: raw a cada {args.interval}s | redis/API a cada {args.rede_intervalo}s | "
           f"historico antigo: {args.historico_dias}d" + (" (desligado)" if not args.historico_dias else "") + "\n")
 
@@ -1046,7 +1428,6 @@ def main():
     numero, ultimo = 1, None
     try:
         if not args.sem_metricas:
-            # historico antigo primeiro (uma unica vez), depois o backfill de 24h
             if args.historico_dias > 0:
                 try:
                     enviar_historico(s3, args, rigs, inicio)
