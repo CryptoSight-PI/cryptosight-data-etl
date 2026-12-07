@@ -5,16 +5,18 @@ MOCK DE DADOS - CryptoSight
 
 Simula o que o coletor real faz.
 
-  0) COMPONENTES (NOVO) -> toda rig passa a monitorar GPU (+ CPU e RAM). Os demais componentes
-                  (disco, swap, temperatura, ventoinha, rede) sao DISTRIBUIDOS entre as rigs de forma
+  0) COMPONENTES -> toda rig monitora GPU (+ CPU e RAM). Os demais componentes
+                  (disco, swap, temperatura, ventoinha) sao DISTRIBUIDOS entre as rigs de forma
                   deterministica pela seed, entao as rigs ficam com conjuntos diferentes.
                   Isso e gravado em maquina_componente (monitorado = 1/0, e linha criada se faltar),
-                  igual ao que o coletor real le do banco. Use --sem-banco para NAO escrever nada.
+                  igual ao que o coletor real le do banco. Linhas DUPLICADAS (mesma maquina +
+                  componente) sao todas sincronizadas e avisadas. Use --sem-banco para NAO escrever nada.
 
-  0b) RIG DO EDA (NOVO) -> UMA rig (a primeira da empresa, ou --rig-eda ID) reproduz os dois graficos do EDA:
+  0b) RIG DO EDA -> UMA rig (a primeira da empresa, ou --rig-eda ID) reproduz os dois graficos do EDA:
                   - CPU: ~58% -> ~83% em 72h (+0,345 %/h), limite 85%, "deve atingir o limite em 6,2 h"
                   - alertas: % de criticos por componente (CPU 37,5 | Disco 16,7 | GPU 50 | RAM 31,8 |
-                    Swap 16,7 | Temperatura 63,6 | Ventoinha 26,7), montados no historico antigo.
+                    Swap 16,7 | Temperatura 63,6 | Ventoinha 26,7), montados no historico antigo
+                    e tambem em HOJE (30% da proporcao).
                   Para isso o limite_max da CPU dessa rig vai para 85 no banco.
 
   VENTOINHA: o coletor real manda em % (fan.current / 5200 * 100), entao o mock tambem manda em %
@@ -24,9 +26,15 @@ Simula o que o coletor real faz.
                   Gera so as colunas dos componentes MONITORADOS de cada maquina.
                   Backfill de 24h + loop continuo, com rampas lineares e ruido pequeno.
 
-  1b) HISTORICO -> dias ANTES das 24h do backfill, enviados UMA vez na partida.
-                  Toda rig recebe de 1 a 3 episodios de pico (exceto a rig do EDA, que recebe os
-                  episodios planejados para bater com o grafico).
+  1a) PICOS DE HOJE -> no primeiro backfill, cada rig recebe picos SO NO DIA DE HOJE (o Java le so hoje),
+                  distribuidos pelos pesos do grafico do EDA (RAM 22, FAN 15, TMP 11, CPU 8, DSK 6, SWP 6, GPU 2).
+                  O componente lider (RAM) e garantido com margem sobre os demais. Componentes que sao
+                  alvo da tendencia sao evitados (nao suja o R2 da previsao). Depois do backfill, o loop
+                  segue a tendencia normal, sem novos picos.
+
+  1b) HISTORICO -> dias ANTES das 24h do backfill, enviados UMA vez na partida, LEVE (1 linha/hora).
+                  Toda rig recebe de 1 a 3 episodios de pico (mesmos pesos), exceto a rig do EDA,
+                  que recebe os episodios planejados para bater com o grafico.
 
   2) REDE (API) -> POST no servidor TypeScript (/api/v1/dispositivo/cadastro) a cada 60s.
   3) MEDICOES  -> 1 JSON por farm no BRONZE (medicoes/...) a cada 60s.
@@ -41,7 +49,7 @@ USO
   python mock.py --api-url http://IP-DA-EC2:3000
   python mock.py --once
   python mock.py --historico-dias 30
-  python mock.py --rig-eda 4              # escolhe a rig do EDA
+  python mock.py --rig-eda 2              # escolhe a rig do EDA
   python mock.py --sem-eda                # nenhuma rig especial
   python mock.py --sem-banco              # nao escreve em maquina_componente (so o mock muda)
   python mock.py --dry-run                # nao usa AWS, API nem escreve no banco: grava em ./mock_saida
@@ -149,7 +157,6 @@ COMPONENTES_OPCIONAIS = {                                 # fracao das rigs que 
     "swap": 0.75,
     "temperatura": 0.60,
     "ventoinha": 0.55,
-    "rede": 0.60,
 }
 ORDEM_COMPONENTES = ["cpu", "ram", "gpu", "disco", "swap", "temperatura", "ventoinha", "rede"]
 SIGLAS = {"cpu": "CPU", "ram": "RAM", "gpu": "GPU", "disco": "DSK", "swap": "SWP",
@@ -189,6 +196,14 @@ EDA_PROPORCOES = {
 }
 EDA_ESCALA = {"disco": 2, "gpu": 4, "swap": 2}   # multiplicador (so para ter mais alertas); cpu e calculado
 COMPS_EDA = tuple(EDA_PROPORCOES)                # a rig do EDA monitora esses 7
+
+# --- picos de HOJE (ultimas 24h, so no primeiro backfill)
+PESO_PICO = {c: tot for c, (_, tot) in EDA_PROPORCOES.items()}   # RAM 22, FAN 15, TMP 11, CPU 8...
+COMPONENTE_LIDER = max(PESO_PICO, key=PESO_PICO.get)             # ram
+PICOS_HOJE = 2            # picos por rig no dia de hoje (reduz sozinho se faltar janela)
+MARGEM_LIDER = 2          # o lider tem que ganhar dos outros por pelo menos 2 picos
+FRACAO_EDA_HOJE = 0.3     # a rig do EDA recebe 30% dos alertas do grafico, hoje
+PICO_CELULA_H = 0.5       # cada episodio da rig do EDA dura 0,5 h
 
 
 # ============================================================ TEMPOS E HISTORICO (edite aqui)
@@ -277,6 +292,7 @@ class Rig:
     picos_hist: list = field(default_factory=list)
     eda: bool = False                                # rig que reproduz os graficos do EDA
     eda_plano: dict = field(default_factory=dict)    # hora -> {coluna: (tipo, nivel)}
+    picos_24h: list = field(default_factory=list)    # picos de hoje (so no backfill)
 
 
 # ============================================================ banco
@@ -319,7 +335,16 @@ def carregar_rigs(empresa_id, seed):
         )
         por_maquina = {}
         for id_maq, nome, monitorado, lo, hi in cur.fetchall():
-            por_maquina.setdefault(id_maq, {})[txt(nome).strip()] = (monitorado, lo, hi)
+            d = por_maquina.setdefault(id_maq, {})
+            chave = txt(nome).strip()
+            if chave in d:
+                # linha duplicada: vale "ligado" se qualquer uma estiver ligada (igual ao WHERE do Java)
+                m0, lo0, hi0 = d[chave]
+                d[chave] = (ligado(m0) or ligado(monitorado),
+                            lo0 if lo0 is not None else lo,
+                            hi0 if hi0 is not None else hi)
+            else:
+                d[chave] = (monitorado, lo, hi)
 
         cur.execute("SHOW COLUMNS FROM integridade_rede")
         colunas_rede = {txt(r[0]) for r in cur.fetchall()}
@@ -355,8 +380,10 @@ def perfil_rig(rng):
     return {
         "freq": rng.uniform(2.2, 3.8),
         "swap_total": rng.choice([8.0, 16.0, 32.0]),
-        "up": rng.uniform(5, 40),
-        "down": rng.uniform(20, 90),
+        # piso de upload/download acima do limite_min da rede (10), mesmo degradado
+        # (22 * 0.60 = 13,2 | 30 * 0.45 = 13,5), senao gera "abaixo do minimo" sem pico real
+        "up": rng.uniform(22, 40),
+        "down": rng.uniform(30, 90),
         "lat_base": rng.uniform(18, 55),
         "lat_pico": rng.uniform(150, 260),
         "jit_base": rng.uniform(1.5, 5),
@@ -406,10 +433,11 @@ def aplicar_em_memoria(rigs, desejado, eda_id):
 
 def sincronizar_banco(rigs, desejado, eda_id):
     """Grava em maquina_componente o que o mock vai gerar: monitorado 1/0, linhas que faltam e,
-    para a rig do EDA, limite_max da CPU = 85. Tudo numa transacao."""
+    para a rig do EDA, limite_max da CPU = 85. Linhas duplicadas sao todas atualizadas.
+    Tudo numa transacao."""
     con = abrir_banco()
     cur = con.cursor()
-    atualizadas = inseridas = 0
+    atualizadas = inseridas = duplicadas = 0
     try:
         cur.execute("SELECT id, LOWER(nome) FROM componente")
         ids_comp = {txt(n).strip(): int(i) for i, n in cur.fetchall()}
@@ -429,7 +457,7 @@ def sincronizar_banco(rigs, desejado, eda_id):
         )
         existentes = {}
         for rid, id_maq, id_comp, mon, lo, hi in cur.fetchall():
-            existentes[(id_maq, id_comp)] = (rid, mon, lo, hi)
+            existentes.setdefault((id_maq, id_comp), []).append((rid, mon, lo, hi))
 
         for r in rigs:
             for nome, (lo_pad, hi_pad) in LIMITES_PADRAO.items():
@@ -438,9 +466,9 @@ def sincronizar_banco(rigs, desejado, eda_id):
                     continue
                 quer = 1 if nome in desejado[r.id] else 0
                 eda_cpu = (r.id == eda_id and nome == "cpu")
-                ex = existentes.get((r.id, cid))
+                linhas = existentes.get((r.id, cid), [])
 
-                if ex is None:
+                if not linhas:
                     if not quer:
                         continue
                     hi_novo = EDA_LIMITE_CPU if eda_cpu else hi_pad
@@ -454,36 +482,37 @@ def sincronizar_banco(rigs, desejado, eda_id):
                     inseridas += 1
                     continue
 
-                rid, mon, lo, hi = ex
-                sets, vals = [], []
-                if ligado(mon) != bool(quer):
-                    sets.append("monitorado = %s")
-                    vals.append(quer)
-                forcado = LIMITES_FORCADOS.get(nome) if quer else None
-                if forcado:
-                    f_lo, f_hi = forcado
-                    if lo is None or float(lo) != f_lo:
+                duplicadas += len(linhas) - 1
+                for rid, mon, lo, hi in linhas:
+                    sets, vals = [], []
+                    if ligado(mon) != bool(quer):
+                        sets.append("monitorado = %s")
+                        vals.append(quer)
+                    forcado = LIMITES_FORCADOS.get(nome) if quer else None
+                    if forcado:
+                        f_lo, f_hi = forcado
+                        if lo is None or float(lo) != f_lo:
+                            sets.append("limite_min = %s")
+                            vals.append(f_lo)
+                        if hi is None or float(hi) != f_hi:
+                            sets.append("limite_max = %s")
+                            vals.append(f_hi)
+                    elif quer and lo is None:
                         sets.append("limite_min = %s")
-                        vals.append(f_lo)
-                    if hi is None or float(hi) != f_hi:
+                        vals.append(lo_pad)
+                    if eda_cpu:
+                        if hi is None or float(hi) != EDA_LIMITE_CPU:
+                            sets.append("limite_max = %s")
+                            vals.append(EDA_LIMITE_CPU)
+                    elif quer and hi is None and not forcado:
                         sets.append("limite_max = %s")
-                        vals.append(f_hi)
-                elif quer and lo is None:
-                    sets.append("limite_min = %s")
-                    vals.append(lo_pad)
-                if eda_cpu:
-                    if hi is None or float(hi) != EDA_LIMITE_CPU:
-                        sets.append("limite_max = %s")
-                        vals.append(EDA_LIMITE_CPU)
-                elif quer and hi is None and not forcado:
-                    sets.append("limite_max = %s")
-                    vals.append(hi_pad)
-                if sets:
-                    cur.execute(
-                        f"UPDATE maquina_componente SET {', '.join(sets)} WHERE id = %s",
-                        vals + [rid],
-                    )
-                    atualizadas += 1
+                        vals.append(hi_pad)
+                    if sets:
+                        cur.execute(
+                            f"UPDATE maquina_componente SET {', '.join(sets)} WHERE id = %s",
+                            vals + [rid],
+                        )
+                        atualizadas += 1
         con.commit()
     except mysql.connector.Error:
         con.rollback()
@@ -491,6 +520,9 @@ def sincronizar_banco(rigs, desejado, eda_id):
     finally:
         cur.close()
         con.close()
+    if duplicadas:
+        print(f"AVISO: {duplicadas} linha(s) DUPLICADA(S) em maquina_componente (mesma maquina+componente). "
+              f"Todas foram sincronizadas, mas vale apagar as duplicatas (o Java gera alerta em dobro).")
     return atualizadas, inseridas
 
 
@@ -707,9 +739,11 @@ def qualidade_rede(rig, t, rng):
 def gerar_linha(rig, ts, t, rng=None, antigo=False, picos_ativos=None):
     """
     Modo normal (antigo=False): backfill 24h e ao vivo.
+      - picos_ativos {coluna: (tipo, nivel)}: pico de hoje, 'crit' (acima do limite) ou 'att' (a menos de 10%).
     Modo historico antigo (antigo=True): cada componente descansa na base, exceto:
       - picos_ativos {coluna: (tipo, nivel)}: tipo 'crit' (acima do limite) ou 'att' (a menos de 10%);
       - rampa com lookback (rig do EDA): segue a reta enquanto estiver dentro da janela.
+    Colunas de componentes NAO monitorados saem vazias.
     """
     rng = rng if rng is not None else rig.rng_csv
     g = rng.gauss
@@ -738,6 +772,16 @@ def gerar_linha(rig, ts, t, rng=None, antigo=False, picos_ativos=None):
                 v[col] = max(cv.piso * 0.9, min(val, cv.teto))
     else:
         v = {col: valor_no_tempo(cv, t, rng) for col, cv in rig.curvas.items()}
+        if picos_ativos:                      # pico de hoje: 'crit' (acima) ou 'att' (a menos de 10%)
+            for col, (tipo, nivel) in picos_ativos.items():
+                cv = rig.curvas.get(col)
+                if not cv:
+                    continue
+                val = nivel + rng.gauss(0, cv.hi * 0.004)
+                if tipo == "crit":
+                    v[col] = min(cv.teto, max(val, cv.hi * 1.004))
+                else:
+                    v[col] = min(cv.hi * 0.995, max(val, cv.hi * 0.905))
 
     if "cpu" in mon and "cpu_percent" in v:
         c["cpu_percent"] = f"{v['cpu_percent']:.2f}"
@@ -749,10 +793,6 @@ def gerar_linha(rig, ts, t, rng=None, antigo=False, picos_ativos=None):
         c["swap_memory_total"] = f"{pf['swap_total']:.2f}"
         c["swap_memory_used"] = f"{pf['swap_total'] * pct / 100:.2f}"
         c["swap_memory_percent"] = f"{pct:.2f}"
-    if "rede" in mon:
-        q = qualidade_rede(rig, t, rng)
-        c["upload_speed"] = f"{q['upload']:.2f}"
-        c["download_speed"] = f"{q['download']:.2f}"
     if "temperatura" in mon and "temperature" in v:
         c["temperature"] = f"{v['temperature']:.2f}"
     if "ventoinha" in mon and "fans_speed" in v:
@@ -772,10 +812,121 @@ def gerar_linha(rig, ts, t, rng=None, antigo=False, picos_ativos=None):
 
 def gerar_csv(rig, instantes, inicio, escala):
     linhas = [";".join(CSV_COLUMNS)]
+    picos = rig.picos_24h
     for ts in instantes:
         t = horas_desde(inicio, escala, ref=ts)
-        linhas.append(gerar_linha(rig, ts.strftime("%Y-%m-%d %H:%M:%S"), t))
+        ativos = ({p["col"]: (p["tipo"], p["valor"]) for p in picos if p["inicio"] <= ts < p["fim"]}
+                  if picos else None)
+        linhas.append(gerar_linha(rig, ts.strftime("%Y-%m-%d %H:%M:%S"), t, picos_ativos=ativos))
     return ("\n".join(linhas) + "\n").encode("utf-8")
+
+
+def janela_hoje(agora, trend_hours):
+    """Janela dos picos: so o DIA DE HOJE (o Java le so hoje), dentro do backfill, terminando 30 min antes de agora."""
+    inicio_bf = hora_cheia(agora) - timedelta(hours=trend_hours - 1)
+    hoje = agora.replace(hour=0, minute=0, second=0, microsecond=0)
+    fim = agora - timedelta(minutes=30)
+    ini = max(hoje, inicio_bf) + timedelta(minutes=15)
+    if fim - ini < timedelta(hours=1.5):          # logo depois da meia-noite: janela minima
+        ini = max(inicio_bf + timedelta(minutes=15), fim - timedelta(hours=1.5))
+    return ini, fim
+
+
+def picos_eda_hoje(rig, ini, celulas, seed):
+    """Rig do EDA: alertas de hoje na mesma proporcao critico/atencao do grafico (CPU fica por conta da rampa)."""
+    rng = random.Random(f"{seed}:eda24:{rig.id}")
+    picos = []
+    for comp, (crit, total) in EDA_PROPORCOES.items():
+        cv = rig.curvas.get(PRIMARIA[comp])
+        if comp == "cpu" or cv is None:
+            continue
+        n_tot = max(1, round(total * FRACAO_EDA_HOJE))
+        n_crit = round(n_tot * crit / total)
+        if n_crit == 0 and crit / total >= 0.4:
+            n_crit = 1
+        folga = max(cv.teto * 0.985 / cv.hi - 1.0, 0.01)
+        ocupado = set()
+        for tipo, qtd in (("crit", n_crit), ("att", n_tot - n_crit)):
+            for _ in range(qtd):
+                j = achar_vaga(celulas, 1, ocupado, rng)
+                if j is None:
+                    break
+                ocupado.add(j)
+                inicio = ini + timedelta(hours=j * PICO_CELULA_H)
+                nivel = (cv.hi * (1 + folga * rng.uniform(0.2, 0.85)) if tipo == "crit"
+                         else cv.hi * rng.uniform(0.93, 0.985))
+                picos.append({"col": PRIMARIA[comp], "inicio": inicio, "tipo": tipo, "valor": nivel,
+                              "fim": inicio + timedelta(hours=PICO_CELULA_H)})
+    return picos
+
+
+def planejar_picos_24h(rigs, agora, trend_hours, seed):
+    """Picos so de HOJE, distribuidos pelos pesos (PESO_PICO). Garante que COMPONENTE_LIDER
+    tenha mais picos que qualquer outro (margem MARGEM_LIDER). Evita o componente-alvo da tendencia."""
+    ini, fim = janela_hoje(agora, trend_hours)
+    L = (fim - ini).total_seconds() / 3600.0
+    celulas = int(L / PICO_CELULA_H)
+    cont = Counter()
+    for r in rigs:
+        r.picos_24h = []
+
+    for r in rigs:                                   # 1) rig do EDA
+        if r.eda and r.curvas:
+            r.picos_24h = picos_eda_hoje(r, ini, celulas, seed)
+            cont.update(COMP_POR_COL[p["col"]] for p in r.picos_24h)
+
+    k_base = max(1, min(PICOS_HOJE, int(L // 1.5)))  # 2) demais: componente com menor (picos / peso)
+    k_max = max(1, int(L / 0.75))
+    plano = {}
+    for r in sorted(rigs, key=lambda x: x.id):
+        if r.eda or not r.curvas:
+            continue
+        comps = sorted(c for c in r.monitorados if c in PRIMARIA and PRIMARIA[c] in r.curvas)
+        cand = [c for c in comps if c not in r.alvos] or comps
+        esc = []
+        for _ in range(k_base):
+            livres = [c for c in cand if c not in esc] or cand
+            c = min(livres, key=lambda c: (cont[c] / PESO_PICO.get(c, 1), -PESO_PICO.get(c, 1), c))
+            esc.append(c)
+            cont[c] += 1
+        plano[r.id] = (r, cand, esc)
+
+    for _ in range(100):                             # 3) garante o lider de hoje
+        outros = max((n for c, n in cont.items() if c != COMPONENTE_LIDER), default=0)
+        if cont[COMPONENTE_LIDER] >= outros + MARGEM_LIDER:
+            break
+        pode = [(len(esc), rid) for rid, (r, cand, esc) in plano.items()
+                if COMPONENTE_LIDER in cand and len(esc) < k_max]
+        if not pode:
+            break
+        plano[min(pode)[1]][2].append(COMPONENTE_LIDER)
+        cont[COMPONENTE_LIDER] += 1
+
+    for rid, (r, cand, esc) in plano.items():        # 4) horarios: um pico por fatia da janela
+        rng = random.Random(f"{seed}:pico24:{r.id}")
+        seg = L / len(esc)
+        for i, comp in enumerate(esc):
+            col = PRIMARIA[comp]
+            cv = r.curvas[col]
+            folga = max(cv.teto * 0.985 / cv.hi - 1.0, 0.01)
+            dur = min(rng.uniform(0.5, 1.25), seg * 0.8)
+            inicio = ini + timedelta(hours=i * seg + rng.uniform(0, max(0.0, seg - dur)))
+            tipo = "att" if rng.random() < 0.3 else "crit"
+            nivel = (cv.hi * (1 + folga * rng.uniform(0.3, 0.9)) if tipo == "crit"
+                     else cv.hi * rng.uniform(0.93, 0.985))
+            r.picos_24h.append({"col": col, "inicio": inicio, "fim": inicio + timedelta(hours=dur),
+                                "tipo": tipo, "valor": nivel})
+
+
+def resumo_picos_24h(rigs):
+    cont = Counter(COMP_POR_COL[p["col"]] for r in rigs for p in r.picos_24h)
+    ranking = cont.most_common()
+    print("           picos de hoje por componente: " + ", ".join(f"{SIGLAS[c]}={n}" for c, n in ranking))
+    if ranking and ranking[0][0] != COMPONENTE_LIDER:
+        print(f"           AVISO: o lider de hoje e {SIGLAS[ranking[0][0]]}, esperado {SIGLAS[COMPONENTE_LIDER]}")
+    sem = [r.id for r in rigs if not r.picos_24h]
+    if sem:
+        print(f"           AVISO: rigs sem pico hoje: {sem}")
 
 
 def instantes_backfill(agora, horas, linhas_por_hora):
@@ -812,6 +963,7 @@ def enviar_rodada(s3, args, rigs, inicio, ultimo, numero, backfill):
     t0 = time.monotonic()
     agora = agora_local()
     if backfill:
+        planejar_picos_24h(rigs, agora, args.trend_hours, args.seed)
         instantes = instantes_backfill(agora, args.trend_hours, args.linhas_hora)
     else:
         instantes = instantes_ao_vivo(ultimo, agora, args.linhas_arquivo)
@@ -837,6 +989,11 @@ def enviar_rodada(s3, args, rigs, inicio, ultimo, numero, backfill):
     destino = f"./{PASTA_DRY_RUN.name} (dry-run)" if args.dry_run else f"bucket {BUCKET}"
     print(f"[{agora:%H:%M:%S}] metricas rodada {numero} ({tipo}): {len(jobs)} arquivos, "
           f"{len(instantes)} linhas cada -> {destino} | {time.monotonic() - t0:.1f}s", flush=True)
+    if backfill:
+        resumo_picos_24h(rigs)
+        # picos so valem no primeiro backfill: o loop ao vivo segue a tendencia normal
+        for r in rigs:
+            r.picos_24h = []
     return when
 
 
@@ -862,7 +1019,7 @@ def planejar_picos(rig, ini_hist, ultimo_pico, picos_max, seed):
     for dia in sorted(rng.sample(sorted(dias), n)):
         inicio = rng.choice(dias[dia])
         dur = rng.randint(1, 3)
-        col = rng.choice(cols)
+        col = rng.choices(cols, weights=[PESO_PICO.get(COMP_POR_COL[c], 1) for c in cols])[0]
         cv = rig.curvas[col]
         folga = max(cv.teto * 0.985 / cv.hi - 1.0, 0.01)
         valor = cv.hi * (1 + folga * rng.uniform(0.15, 0.9))
@@ -988,7 +1145,7 @@ def relatorio_eda(rig, esperado):
 
 
 def enviar_historico(s3, args, rigs, inicio):
-    """Historico antigo, enviado UMA vez na partida: 1 arquivo por rig por dia.
+    """Historico antigo, enviado UMA vez na partida: 1 arquivo por rig por dia (leve: 1 linha/hora).
     Termina antes do backfill de 24h. Chave deterministica: rodar de novo no mesmo dia sobrescreve."""
     t0 = time.monotonic()
     agora = agora_local()
@@ -1237,8 +1394,8 @@ def parse_args():
     p.add_argument("--trend-hours", type=int, default=24,
                    help="horas de backfill (minimo 6 para o Gold prever; 24 = R2 mais firme)")
     p.add_argument("--linhas-hora", type=int, default=4, help="linhas por hora no backfill")
-    p.add_argument("--linhas-hora-hist", type=int, default=4,
-                   help="linhas por hora no historico antigo (4 = mesma densidade do backfill)")
+    p.add_argument("--linhas-hora-hist", type=int, default=1,
+                   help="linhas por hora no historico antigo (1 = leve; a ETL demora menos)")
     p.add_argument("--linhas-arquivo", type=int, default=4, help="linhas por arquivo ao vivo")
     p.add_argument("--interval", type=int, default=INTERVALO_RAW_S,
                    help=f"segundos entre rodadas de metricas (padrao {INTERVALO_RAW_S})")
@@ -1325,12 +1482,19 @@ def main():
     # ---------- componentes monitorados por rig (GPU em todas + distribuicao dos demais)
     desejado = definir_componentes(rigs, args.seed, eda_id)
     gravar_banco = not (args.sem_banco or args.dry_run)
+    print(f"banco em uso: {DB['host']}:{DB['port']}/{DB['database']}")
     if gravar_banco:
         try:
             atualizadas, inseridas = sincronizar_banco(rigs, desejado, eda_id)
             print(f"banco: maquina_componente -> {atualizadas} linhas atualizadas, {inseridas} criadas.")
             rigs, colunas_rede = carregar_rigs(args.empresa_id, args.seed)   # usa exatamente o que ficou no banco
             por_id = {r.id: r for r in rigs}
+            # conferencia: o que ficou no banco tem que bater com o plano do mock
+            comparaveis = set(LIMITES_PADRAO)
+            diverge = [r.id for r in rigs if (r.monitorados & comparaveis) != desejado[r.id]]
+            if diverge:
+                print(f"AVISO: rigs cujo banco NAO bate com o plano do mock: {diverge} "
+                      f"(componente ausente na tabela 'componente'?). O Java vai ver o banco, nao o plano.")
         except mysql.connector.Error as e:
             print(f"AVISO: nao consegui gravar em maquina_componente ({e}). "
                   f"O mock segue, mas o ETL/dashboard NAO vao ver os componentes novos.")
@@ -1338,7 +1502,8 @@ def main():
     else:
         aplicar_em_memoria(rigs, desejado, eda_id)
         if not args.dry_run:
-            print("AVISO: --sem-banco: o banco nao foi alterado; o ETL/dashboard seguem com os componentes do banco.")
+            print("AVISO: --sem-banco: o banco nao foi alterado; o ETL/dashboard seguem com os componentes do banco "
+                  "(o Java pode gerar alerta de componente que o mock nao gera).")
 
     for r in rigs:
         forcar_limites_unidade(r)
