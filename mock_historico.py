@@ -106,7 +106,7 @@ DB = {
 BUCKET = os.getenv("AWS_BUCKET_BRONZE") or os.getenv("AWS_BUCKET_RAW")
 REGION = os.getenv("AWS_DEFAULT_REGION") or None
 
-API_URL = "http://localhost:3000"
+API_URL = "https://cryptosight.com.br:3000"
 API_PATH = "/api/v1/dispositivo/cadastro"
 
 FUSO_COLETOR = "America/Sao_Paulo"
